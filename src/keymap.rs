@@ -229,16 +229,39 @@ mod tests {
             state >> 11
         };
         for &len in &[8usize, 12] {
-            let space = 62u64.pow(len as u32);
+            // The counter domain is u64 and 62^12 exceeds it,
+            // so for len 12 the reachable space saturates at
+            // the top of the u64 range. (62^11 already
+            // overflows; the old code computed these with
+            // plain pow(), which panicked in debug builds and
+            // silently wrapped in release, so the len-12
+            // sampling and boundary starts were arbitrary
+            // wrapped values rather than the intended ones.)
+            let space = 62u64.checked_pow(len as u32).unwrap_or(u64::MAX);
             // Randomised start points, including mid-space seeks
             // and the 62^k boundaries; walk 2,000 steps from each
             // and compare every key against the division mapping.
             let mut starts: Vec<u64> = (0..24).map(|_| next() % (space - 4096)).collect();
             for k in 1..len {
-                let b = 62u64.pow(k as u32);
-                starts.extend([b - 1, b, b + 1]);
+                // Boundaries outside the u64 counter domain
+                // (62^11 and up) cannot be seeked; skip them.
+                if let Some(b) = 62u64.checked_pow(k as u32) {
+                    starts.extend([b - 1, b, b + 1]);
+                }
             }
-            starts.extend([0, space - 1]);
+            // Top start: the end of the space when it fits
+            // (the walk steps over the 62^len rollover, which
+            // the mapping defines); in the saturated case the
+            // highest start whose 2,000-step walk stays
+            // inside the u64 domain (a walk must not wrap
+            // the counter itself: past u64::MAX the
+            // odometer digits and counter_to_key diverge).
+            let top = if space == u64::MAX {
+                space - 4096
+            } else {
+                space - 1
+            };
+            starts.extend([0, top]);
             let mut odo = KeyOdometer::new(CHARSET, len);
             for &start in &starts {
                 odo.seek(start);

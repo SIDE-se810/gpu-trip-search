@@ -75,14 +75,17 @@ fn verify(gpu: &Gpu) -> GpuResult<()> {
         p62(5) + 7,
         p62(8) + 12_345,
         p62(10) + 999,
-        p62(11) - 1,
-        p62(11),
-        p62(11) + 54_321,
         123_456_789,
         999_999_937,
         1 << 32,
         (1 << 40) + 3,
-        p62(12) - 1,
+        // 62^11 and 62^12 exceed the u64 counter domain, so
+        // they cannot be counters. Entries for them were
+        // here before, but pow() wrapped silently in
+        // release builds (and would panic in debug), so
+        // they cross-checked arbitrary wrapped values
+        // instead of the intended boundaries; 62^10 above
+        // is the largest in-domain power boundary.
     ]);
     let gpu_trips = gpu.dump(&counters)?;
     let mut mismatches = 0;

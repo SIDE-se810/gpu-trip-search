@@ -94,7 +94,12 @@ fn fused_trips_64_match_legacy_102400() {
     let mut starts: Vec<u64> = vec![0, 1, 61, 62, 63, P5 - 64, P5, P5 + 1, 62u64.pow(8) - 64];
     for k in 1..8u32 {
         let b = 62u64.pow(k);
-        starts.extend([b - 64, b, b + 64]);
+        // saturating_sub: at k = 1 the boundary 62 has no
+        // start a full 64-wide batch below it (plain
+        // subtraction underflowed and panicked in debug
+        // builds). Start 0 stands in for it: its batch
+        // covers the 62 boundary from inside the window.
+        starts.extend([b.saturating_sub(64), b, b + 64]);
     }
     let mut checked = 0usize;
     for &s in &starts {
