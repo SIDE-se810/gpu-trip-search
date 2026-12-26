@@ -1,0 +1,20 @@
+[package]
+name = "trip-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "OpenCL host harness for scheme B (Phase 2) and scheme A (Phase 3) GPU kernels (GPU trip search tool)"
+license = "GPL-3.0-or-later"
+
+# The harness lives in its own crate so the Phase 1 reference library
+# (trip-core) stays free of GPU dependencies. It links the system
+# OpenCL.dll through the import library in ../opencl-lib (generated on
+# ykdesk from the DLL's export table; see build.rs).
+[dependencies]
+trip-core = { path = ".." }
+ocl = "0.19"
+ctrlc = "3"
+# Phase 6: the CPU engine hashes scheme B candidates directly.
+# Feature unification with trip-core's target-gated `asm` feature
+# applies on non-Windows targets; on Windows this stays the
+# pure-Rust path (only used by tests there).
+sha1 = "0.10"

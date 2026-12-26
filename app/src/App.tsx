@@ -1,0 +1,668 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+
+// ---------------------------------------------------------------------
+// DTOs (mirror the Rust backend; serde camelCase)
+// ---------------------------------------------------------------------
+
+type PatternReport = {
+  source: string;
+  ok: boolean;
+  error: string | null;
+  preview: string | null;
+  warnings: string[];
+  expectedTrials: number | null;
+};
+
+type Progress = {
+  state: string;
+  nextCounter: number;
+  totalTrials: number;
+  totalHits: number;
+  instantSpeed: number;
+  avgSpeed: number;
+  peakSpeed: number;
+  elapsedSecs: number;
+  etaSecs: number | null;
+  progressRatio: number | null;
+  keySpaceRatio: number;
+};
+
+type Hit = {
+  counter: number;
+  key: string;
+  trip: string;
+  pattern: string;
+};
+
+type Finished = {
+  state: string; // completed | interrupted | error
+  error: string | null;
+  totalTrials: number;
+  totalHits: number;
+  nextCounter: number;
+};
+
+type SessionInfo = {
+  board: string;
+  scheme: string;
+  digits: number;
+  patterns: string[];
+  previews: string[];
+  charset: string;
+  keyLength: number;
+  startCounter: number;
+  endCounter: number | null;
+  nextCounter: number;
+  totalTrials: number;
+  totalHits: number;
+  elapsedSecs: number;
+  state: string;
+  resumable: boolean;
+  hits: Hit[];
+};
+
+type StatusKind = "idle" | "running" | "stopping" | "resumable" | "completed" | "error";
+
+// ---------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------
+
+function fmtSpeed(v: number): string {
+  if (!isFinite(v) || v <= 0) return "0 trips/s";
+  if (v >= 1e9) return `${(v / 1e9).toFixed(2)} G trips/s`;
+  if (v >= 1e6) return `${(v / 1e6).toFixed(1)} M trips/s`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(1)} K trips/s`;
+  return `${Math.round(v)} trips/s`;
+}
+
+function fmtCount(v: number): string {
+  return v.toLocaleString("en-US");
+}
+
+function fmtTrials(v: number | null): string {
+  if (v == null || !isFinite(v)) return "—";
+  if (v >= 1e12) return `約${(v / 1e12).toFixed(1)}兆回`;
+  if (v >= 1e8) return `約${(v / 1e8).toFixed(1)}億回`;
+  if (v >= 1e4) return `約${(v / 1e4).toFixed(1)}万回`;
+  return `約${Math.round(v).toLocaleString("en-US")}回`;
+}
+
+function fmtDuration(secs: number | null): string {
+  if (secs == null || !isFinite(secs)) return "—";
+  const s = Math.max(0, Math.round(secs));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}時間${m}分`;
+  if (m > 0) return `${m}分${r}秒`;
+  return `${r}秒`;
+}
+
+const BOARDS = [
+  { name: "5ch", enabled: true },
+  { name: "ふたば", enabled: false },
+  { name: "2ch.sc", enabled: false },
+  { name: "おーぷん2ちゃんねる", enabled: false },
+];
+
+// ---------------------------------------------------------------------
+
+export default function App() {
+  const [digits, setDigits] = useState<10 | 12>(12);
+  const [rows, setRows] = useState<string[]>(["^SHUN"]);
+  const [reports, setReports] = useState<Map<number, PatternReport>>(new Map());
+  const [sessionDir, setSessionDir] = useState("");
+  const [maxTrials, setMaxTrials] = useState("");
+  const [running, setRunning] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [progress, setProgress] = useState<Progress | null>(null);
+  const [hits, setHits] = useState<Hit[]>([]);
+  const [status, setStatus] = useState<StatusKind>("idle");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [info, setInfo] = useState<SessionInfo | null>(null);
+  const [infoError, setInfoError] = useState<string | null>(null);
+  const hitsEndRef = useRef<HTMLDivElement | null>(null);
+
+  const activePatterns = useMemo(
+    () => rows.map((r) => r.trim()).filter((r) => r.length > 0),
+    [rows],
+  );
+  // Map from active-pattern index -> original row index.
+  const activeRowIdx = useMemo(() => {
+    const out: number[] = [];
+    rows.forEach((r, i) => {
+      if (r.trim().length > 0) out.push(i);
+    });
+    return out;
+  }, [rows]);
+
+  const hasError = activePatterns.length > 0 && activeRowIdx.some((rowIdx, k) => {
+    const rep = reports.get(k);
+    return rep != null && !rep.ok;
+  });
+  const allValidated =
+    activePatterns.length > 0 &&
+    activeRowIdx.every((_, k) => reports.get(k)?.ok === true);
+
+  // ---- live validation (debounced) ----
+  useEffect(() => {
+    if (activePatterns.length === 0) {
+      setReports(new Map());
+      return;
+    }
+    const t = setTimeout(() => {
+      invoke<PatternReport[]>("validate_patterns", {
+        patterns: activePatterns,
+        digits,
+      })
+        .then((reps) => {
+          const m = new Map<number, PatternReport>();
+          reps.forEach((rep, k) => m.set(k, rep));
+          setReports(m);
+        })
+        .catch(() => {
+          /* backend unavailable (e.g. plain browser dev) */
+        });
+    }, 250);
+    return () => clearTimeout(t);
+  }, [activePatterns, digits]);
+
+  // ---- events ----
+  useEffect(() => {
+    const unlistens: UnlistenFn[] = [];
+    (async () => {
+      unlistens.push(
+        await listen<Progress>("progress", (e) => setProgress(e.payload)),
+      );
+      unlistens.push(
+        await listen<Hit>("hit", (e) =>
+          setHits((prev) => [...prev, e.payload]),
+        ),
+      );
+      unlistens.push(
+        await listen<Finished>("finished", (e) => {
+          const f = e.payload;
+          setRunning(false);
+          setStopping(false);
+          if (f.state === "completed") {
+            setStatus("completed");
+            setErrorMsg(null);
+          } else if (f.state === "interrupted") {
+            setStatus("resumable");
+            setErrorMsg(null);
+          } else {
+            setStatus("error");
+            setErrorMsg(f.error ?? "不明なエラーが発生しました");
+          }
+        }),
+      );
+    })().catch(() => {});
+    return () => {
+      unlistens.forEach((u) => u());
+    };
+  }, []);
+
+  useEffect(() => {
+    hitsEndRef.current?.scrollIntoView({ block: "nearest" });
+  }, [hits]);
+
+  // ---- actions ----
+  const pickDir = useCallback(async () => {
+    const picked = await open({ directory: true, multiple: false });
+    if (typeof picked === "string") {
+      setSessionDir(picked);
+      setInfo(null);
+      setInfoError(null);
+    }
+  }, []);
+
+  const start = useCallback(async () => {
+    setErrorMsg(null);
+    setInfoError(null);
+    setHits([]);
+    setProgress(null);
+    const mt = maxTrials.trim() === "" ? null : Number(maxTrials.trim());
+    try {
+      await invoke("start_search", {
+        req: {
+          digits,
+          patterns: activePatterns,
+          sessionDir,
+          maxTrials: mt != null && isFinite(mt) && mt > 0 ? Math.floor(mt) : null,
+          endCounter: null,
+        },
+      });
+      setRunning(true);
+      setStatus("running");
+    } catch (e) {
+      setStatus("error");
+      setErrorMsg(String(e));
+    }
+  }, [digits, activePatterns, sessionDir, maxTrials]);
+
+  const stop = useCallback(async () => {
+    setStopping(true);
+    try {
+      await invoke<boolean>("stop_search");
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const loadInfo = useCallback(async () => {
+    setInfoError(null);
+    setInfo(null);
+    try {
+      const i = await invoke<SessionInfo>("get_session_info", {
+        sessionDir,
+      });
+      setInfo(i);
+      setHits(i.hits);
+      setProgress(null);
+    } catch (e) {
+      setInfoError(String(e));
+    }
+  }, [sessionDir]);
+
+  const resume = useCallback(async () => {
+    setErrorMsg(null);
+    try {
+      await invoke("resume_search", { sessionDir });
+      setRunning(true);
+      setStatus("running");
+    } catch (e) {
+      setStatus("error");
+      setErrorMsg(String(e));
+    }
+  }, [sessionDir]);
+
+  // ---- pattern row editing ----
+  const setRow = (i: number, v: string) =>
+    setRows((prev) => prev.map((r, k) => (k === i ? v : r)));
+  const removeRow = (i: number) =>
+    setRows((prev) => (prev.length <= 1 ? [""] : prev.filter((_, k) => k !== i)));
+  const addRow = () => setRows((prev) => [...prev, ""]);
+  const pasteRows = (i: number, text: string) => {
+    const parts = text.split(/\r?\n/).map((s) => s.trim()).filter((s) => s !== "");
+    if (parts.length <= 1) return false;
+    setRows((prev) => {
+      const next = [...prev];
+      next.splice(i, 1, ...parts);
+      return next;
+    });
+    return true;
+  };
+
+  const statusPill = (() => {
+    switch (status) {
+      case "running":
+        return { label: stopping ? "保存中…" : "実行中", cls: "bg-accent/20 text-accent" };
+      case "resumable":
+        return { label: "再開可能", cls: "bg-warn/20 text-warn" };
+      case "completed":
+        return { label: "完了", cls: "bg-ok/20 text-ok" };
+      case "error":
+        return { label: "エラー", cls: "bg-danger/20 text-danger" };
+      default:
+        return { label: "停止中", cls: "bg-card2 text-sub" };
+    }
+  })();
+
+  const ratio = progress?.progressRatio ?? progress?.keySpaceRatio ?? 0;
+  const ratioLabel =
+    progress?.progressRatio != null
+      ? `${(progress.progressRatio * 100).toFixed(2)}%（探索範囲に対する進捗）`
+      : "キー空間全体に対する進捗（上限未設定）";
+
+  const canStart =
+    !running && allValidated && !hasError && sessionDir.trim() !== "";
+  const canResume = !running && info?.resumable === true && sessionDir.trim() !== "";
+
+  return (
+    <div className="flex h-full">
+      {/* ---------- left sidebar ---------- */}
+      <aside className="flex w-72 shrink-0 flex-col gap-4 overflow-y-auto p-4">
+        <div className="rounded-2xl bg-card p-4 shadow">
+          <h2 className="mb-2 text-sm font-semibold text-sub">掲示板</h2>
+          <div className="flex flex-col gap-1.5">
+            {BOARDS.map((b) => (
+              <label
+                key={b.name}
+                className={`flex items-center gap-2 text-sm ${b.enabled ? "" : "text-sub"}`}
+              >
+                <input
+                  type="checkbox"
+                  checked={b.enabled}
+                  disabled={!b.enabled}
+                  readOnly={b.enabled}
+                  className="accent-cyan-500"
+                />
+                {b.name}
+                {!b.enabled && <span className="text-xs">（未実装）</span>}
+              </label>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-card p-4 shadow">
+          <h2 className="mb-2 text-sm font-semibold text-sub">トリップ桁数</h2>
+          <div className="flex overflow-hidden rounded-xl border border-line">
+            {([12, 10] as const).map((d) => (
+              <button
+                key={d}
+                disabled={running}
+                onClick={() => setDigits(d)}
+                className={`flex-1 px-3 py-2 text-sm font-semibold transition ${
+                  digits === d
+                    ? "bg-accent text-[#06222b]"
+                    : "bg-card2 text-sub hover:text-main"
+                } disabled:opacity-50`}
+              >
+                {d}桁
+                <span className="ml-1 text-xs font-normal">
+                  {d === 12 ? "SHA-1" : "DES"}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-card p-4 shadow">
+          <h2 className="mb-2 text-sm font-semibold text-sub">キー設定</h2>
+          <dl className="space-y-1 text-sm">
+            <div className="flex justify-between">
+              <dt className="text-sub">文字種</dt>
+              <dd>英数字 62文字</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-sub">キー長</dt>
+              <dd>{digits === 12 ? "12文字" : "8文字"}</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-sub">変換順序</dt>
+              <dd className="font-mono text-xs leading-5">0-9 → A-Z → a-z</dd>
+            </div>
+          </dl>
+          <label className="mt-2 flex items-center gap-2 text-sm text-sub">
+            <input type="checkbox" disabled className="accent-cyan-500" />
+            記号を追加
+            <span className="text-xs">（カーネル未対応）</span>
+          </label>
+        </div>
+
+        <div className="rounded-2xl bg-card p-4 shadow">
+          <h2 className="mb-2 text-sm font-semibold text-sub">セッション</h2>
+          <button
+            onClick={pickDir}
+            className="w-full rounded-xl bg-card2 px-3 py-2 text-sm hover:bg-line/40"
+          >
+            セッションフォルダを選ぶ
+          </button>
+          <p className="mt-2 break-all font-mono text-xs text-sub">
+            {sessionDir || "（未選択）"}
+          </p>
+          <label className="mt-3 block text-xs text-sub">
+            最大試行回数（空欄 = 無制限）
+            <input
+              value={maxTrials}
+              onChange={(e) => setMaxTrials(e.target.value.replace(/[^0-9]/g, ""))}
+              disabled={running}
+              placeholder="例: 100000000"
+              className="mt-1 w-full rounded-lg border border-line bg-card2 px-2 py-1.5 font-mono text-sm text-main outline-none focus:border-accent"
+            />
+          </label>
+          <div className="mt-3 flex gap-2">
+            <button
+              onClick={start}
+              disabled={!canStart}
+              className="flex-1 rounded-xl bg-accent px-3 py-2 text-sm font-bold text-[#06222b] transition disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              開始
+            </button>
+            <button
+              onClick={stop}
+              disabled={!running || stopping}
+              className="flex-1 rounded-xl bg-card2 px-3 py-2 text-sm font-semibold hover:bg-line/40 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              停止
+            </button>
+          </div>
+          <div className="mt-2 flex gap-2">
+            <button
+              onClick={loadInfo}
+              disabled={running || sessionDir.trim() === ""}
+              className="flex-1 rounded-xl bg-card2 px-3 py-2 text-sm hover:bg-line/40 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              セッション読込
+            </button>
+            <button
+              onClick={resume}
+              disabled={!canResume}
+              className="flex-1 rounded-xl bg-card2 px-3 py-2 text-sm font-semibold hover:bg-line/40 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              再開
+            </button>
+          </div>
+          {infoError && (
+            <p className="mt-2 text-xs text-danger">{infoError}</p>
+          )}
+          {info && (
+            <dl className="mt-3 space-y-1 border-t border-line pt-2 text-xs">
+              <div className="flex justify-between">
+                <dt className="text-sub">保存済み設定</dt>
+                <dd>
+                  {info.digits}桁 / {info.scheme}方式
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-sub">パターン</dt>
+                <dd className="font-mono">{info.patterns.join(" ")}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-sub">次カウンタ</dt>
+                <dd className="font-mono">{fmtCount(info.nextCounter)}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-sub">累計試行</dt>
+                <dd className="font-mono">{fmtCount(info.totalTrials)}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-sub">状態</dt>
+                <dd>{info.resumable ? "再開可能" : info.state}</dd>
+              </div>
+            </dl>
+          )}
+        </div>
+      </aside>
+
+      {/* ---------- main ---------- */}
+      <main className="flex min-w-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
+        <div className="flex items-center gap-3">
+          <h1 className="text-lg font-bold">GPUトリップ検索</h1>
+          <span className={`rounded-full px-3 py-1 text-xs font-semibold ${statusPill.cls}`}>
+            {statusPill.label}
+          </span>
+          <span className="text-xs text-sub">RX 7800 XT / OpenCL / GPU専用</span>
+        </div>
+
+        {errorMsg && (
+          <div className="rounded-2xl border border-danger/50 bg-danger/10 px-4 py-3 text-sm text-danger">
+            {errorMsg}
+          </div>
+        )}
+
+        {/* speed + stats */}
+        <div className="grid grid-cols-3 gap-4">
+          <div className="col-span-1 rounded-2xl bg-card p-5 shadow">
+            <p className="text-xs text-sub">瞬間速度（直近5秒平均）</p>
+            <p className="mt-1 text-4xl font-bold tabular-nums text-accent">
+              {progress ? fmtSpeed(progress.instantSpeed) : "—"}
+            </p>
+            <div className="mt-3 flex gap-4 text-sm">
+              <span>
+                <span className="text-sub">平均 </span>
+                <span className="font-mono">
+                  {progress ? fmtSpeed(progress.avgSpeed) : "—"}
+                </span>
+              </span>
+              <span>
+                <span className="text-sub">最大 </span>
+                <span className="font-mono">
+                  {progress ? fmtSpeed(progress.peakSpeed) : "—"}
+                </span>
+              </span>
+            </div>
+          </div>
+          <div className="rounded-2xl bg-card p-5 shadow">
+            <p className="text-xs text-sub">試行回数 / ヒット</p>
+            <p className="mt-1 font-mono text-2xl font-semibold tabular-nums">
+              {progress ? fmtCount(progress.totalTrials) : info ? fmtCount(info.totalTrials) : "0"}
+            </p>
+            <p className="mt-1 text-sm">
+              ヒット{" "}
+              <span className="font-mono font-semibold text-accent">
+                {progress ? progress.totalHits : hits.length}
+              </span>{" "}
+              件
+            </p>
+            <p className="mt-1 font-mono text-xs text-sub">
+              次カウンタ {progress ? fmtCount(progress.nextCounter) : "—"}
+            </p>
+          </div>
+          <div className="rounded-2xl bg-card p-5 shadow">
+            <p className="text-xs text-sub">経過時間 / ETA（平均速度ベース）</p>
+            <p className="mt-1 font-mono text-2xl font-semibold tabular-nums">
+              {progress ? fmtDuration(progress.elapsedSecs) : "—"}
+            </p>
+            <p className="mt-1 text-sm">
+              残り{" "}
+              <span className="font-mono">
+                {progress?.progressRatio != null
+                  ? fmtDuration(progress.etaSecs)
+                  : "—（上限未設定）"}
+              </span>
+            </p>
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-card p-4 shadow">
+          <div className="h-3 w-full overflow-hidden rounded-full bg-card2">
+            <div
+              className="h-full rounded-full bg-accent transition-all duration-500"
+              style={{ width: `${Math.max(ratio * 100, progress ? 0.4 : 0)}%` }}
+            />
+          </div>
+          <p className="mt-1.5 text-xs text-sub">{ratioLabel}</p>
+        </div>
+
+        {/* targets + hits */}
+        <div className="grid min-h-0 flex-1 grid-cols-2 gap-4">
+          <div className="flex min-h-0 flex-col rounded-2xl bg-card p-4 shadow">
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-sub">
+                ターゲット（1行1パターン、最大16件）
+              </h2>
+              <button
+                onClick={addRow}
+                disabled={running || rows.length >= 16}
+                className="rounded-lg bg-card2 px-2 py-1 text-xs hover:bg-line/40 disabled:opacity-40"
+              >
+                ＋ 行を追加
+              </button>
+            </div>
+            <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
+              {rows.map((row, i) => {
+                const k = activeRowIdx.indexOf(i);
+                const rep = k >= 0 ? reports.get(k) : undefined;
+                return (
+                  <div key={i} className="rounded-xl bg-card2 p-2.5">
+                    <div className="flex items-center gap-2">
+                      <input
+                        value={row}
+                        disabled={running}
+                        onChange={(e) => setRow(i, e.target.value)}
+                        onPaste={(e) => {
+                          const text = e.clipboardData.getData("text");
+                          if (pasteRows(i, text)) e.preventDefault();
+                        }}
+                        placeholder="^SHUN"
+                        spellCheck={false}
+                        className={`min-w-0 flex-1 rounded-lg border bg-card px-2 py-1.5 font-mono text-sm text-main outline-none ${
+                          rep && !rep.ok ? "border-danger" : "border-line focus:border-accent"
+                        } disabled:opacity-60`}
+                      />
+                      <button
+                        onClick={() => removeRow(i)}
+                        disabled={running}
+                        className="rounded-lg px-2 py-1 text-xs text-sub hover:bg-line/40 disabled:opacity-40"
+                      >
+                        削除
+                      </button>
+                    </div>
+                    {rep && rep.ok && (
+                      <p className="mt-1.5 flex flex-wrap items-baseline gap-x-3 font-mono text-xs">
+                        <span className="text-accent">{rep.preview}</span>
+                        <span className="text-sub">
+                          期待試行回数 {fmtTrials(rep.expectedTrials)}
+                        </span>
+                      </p>
+                    )}
+                    {rep && rep.ok &&
+                      rep.warnings.map((w, wi) => (
+                        <p key={wi} className="mt-1 text-xs text-warn">
+                          {w}
+                        </p>
+                      ))}
+                    {rep && !rep.ok && (
+                      <p className="mt-1 text-xs text-danger">{rep.error}</p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <p className="mt-2 text-xs text-sub">
+              記法: そのまま書くと部分一致 / ^先頭一致 / $末尾一致 / [Aa]
+              文字クラス。エラーがある間は開始できません。
+            </p>
+          </div>
+
+          <div className="flex min-h-0 flex-col rounded-2xl bg-card p-4 shadow">
+            <h2 className="mb-2 text-sm font-semibold text-sub">
+              ヒット一覧（{hits.length}件・記録順）
+            </h2>
+            <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+              {hits.length === 0 ? (
+                <p className="text-sm text-sub">まだヒットはありません。</p>
+              ) : (
+                <table className="w-full text-left font-mono text-xs">
+                  <thead>
+                    <tr className="text-sub">
+                      <th className="py-1 pr-2 font-normal">キー</th>
+                      <th className="py-1 pr-2 font-normal">トリップ</th>
+                      <th className="py-1 pr-2 font-normal">パターン</th>
+                      <th className="py-1 font-normal">カウンタ</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {hits.map((h, i) => (
+                      <tr key={i} className="border-t border-line/60">
+                        <td className="py-1 pr-2">#{h.key}</td>
+                        <td className="py-1 pr-2 text-accent">◆{h.trip}</td>
+                        <td className="py-1 pr-2">{h.pattern}</td>
+                        <td className="py-1 tabular-nums">{fmtCount(h.counter)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              <div ref={hitsEndRef} />
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}

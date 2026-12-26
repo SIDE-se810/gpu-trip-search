@@ -1,0 +1,39 @@
+[package]
+name = "trip-core"
+version = "0.1.0"
+edition = "2021"
+description = "CPU reference implementation of 5ch tripcode generation (GPU trip search tool, Phase 1)"
+license = "GPL-3.0-or-later"
+
+# Scheme B uses the well-known crates (crates.io reachability verified on
+# ykdesk 2026-12-25). Traditional DES crypt has no reliable crate, so
+# src/des_crypt.rs is hand-written and judged by the Phase 0 test vectors.
+[dependencies]
+sha2 = "0.10"
+base64 = "0.22"
+# Phase 7: SIMD-wide bitslice DES (des_bitslice_simd) — `wide`
+# provides the portable vector types (u64x2 / u64x4) the generic
+# Plane implementation is written against. Pure Rust, no build
+# script, so the Windows/MSVC check build is unaffected.
+wide = "0.7"
+
+# Phase 6: the native CPU engine wants the sha1 crate's hardware
+# acceleration (the `asm` feature: runtime-dispatched SHA-NI /
+# AVX2 code on x86_64, ARMv8 crypto-extension code on aarch64 —
+# muse-node's Cortex-A55 exposes the `sha1` CPU feature). It is
+# enabled on non-Windows targets only, so the Windows/MSVC build
+# on ykdesk (and the `cargo check --target x86_64-pc-windows-msvc`
+# cross-check run from Linux) keeps using the pure-Rust path,
+# which is all the GUI's verification duties need.
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+sha1 = { version = "0.10", features = ["asm"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+sha1 = "0.10"
+
+# Phase 2 adds the OpenCL host harness as a workspace member so the
+# reference library and the GPU code build (and test) together.
+# Phase 4b adds the Tauri GUI app (app/src-tauri), which drives the
+# trip-gpu library.
+[workspace]
+members = ["trip-gpu", "app/src-tauri"]

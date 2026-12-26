@@ -1,0 +1,34 @@
+scheme,key,trip,source,verified
+A,istrip,/WG5qp963c,Wikipedia worked example,yes
+A,Wikipedia,Ig9vRBfuyA,Wikipedia article example,yes
+A,テスト,SQ2Wyjdi7M,labelog PHP; monooki C# (key bytes are Shift_JIS),yes
+A,ニコニコ,pA8Bpf.Qvk,GitHub gist doctest (key bytes are Shift_JIS),yes
+A,password,ozOtJW9BFA,4chan FAQ example (same DES scheme),yes
+A,a,ZnBI2EKkq.,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,ab,85qvGhCCNc,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,12345678,WBRXcNtpf.,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,123456789,WBRXcNtpf.,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,12345678901,WBRXcNtpf.,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,p:ssword,Dva2mYB4n.,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,p@ssword,an0RnzvL2.,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,p[word12,JS4XD5nkuU,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,a;>bcdef,Kh1fadL2tw,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,p ssword,NJo242P1h2,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,p{ssword,1xvSQdlqVk,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,ab#cdefg,Gs6l4XN6J.,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,#abc,1xZTiQ/Rnc,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+A,$abc,p2qEYvbRJs,computed: perl crypt + passlib pure-Python DES + python crypt,yes
+B,passwordaaaa,IIoop1/UI1vn,Qiita trip glossary example (Jinrou Online variant; ASCII key),yes
+B,123456789012,jZk8zfYo4m4X,computed: python hashlib + perl Digest::SHA + sha1sum,yes
+B,abcdefghijklmnopqrstuvwxyz0123456789,0phQSaZ3u8S0,computed: python hashlib + perl Digest::SHA + sha1sum,yes
+B,123456789012X,K3QQXfFtesKj,computed: python hashlib + perl Digest::SHA + sha1sum,yes
+B,123456789012Y,V3MzkyZP4bPP,computed: python hashlib + perl Digest::SHA + sha1sum,yes
+B,hello world!,QwzjTQIHJO11,computed: python hashlib + perl Digest::SHA + sha1sum,yes
+B,SHUNtrip2025,YsbCYsKQX5jX,computed: python hashlib + perl Digest::SHA + sha1sum,yes
+B,あいうえおか,N0mUb9Yq8DyS,computed on Shift_JIS bytes: python hashlib + perl Digest::SHA + sha1sum,yes
+B,plussearch0000,.eLGYJFak6fH,computed: python hashlib + perl Digest::SHA + sha1sum (raw base64 +eLGYJFak6fH),yes
+special,#0123456789abcdef,ClNHFHdYIw,computed: perl crypt + passlib pure-Python DES; algorithm: Wikipedia + labelog,yes
+special,#0123456789abcdefAb,wvbRpNedRY,computed: perl crypt + passlib pure-Python DES; algorithm: Wikipedia + labelog,yes
+special,#deadbeefcafebabez,VSxHRmraZQ,computed: perl crypt + passlib pure-Python DES; algorithm: Wikipedia + labelog,yes
+rejected,#0123456789abcdeg,???,"classification only: Wikipedia + labelog + monooki (# start, >=12 bytes, not the hex form)",no
+rejected,$abcdefghijkl,???,"classification only: Wikipedia + labelog + monooki ($ start, >=12 bytes)",no

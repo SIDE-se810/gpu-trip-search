@@ -1,0 +1,20 @@
+[package]
+name = "trip-search-app"
+version = "0.1.0"
+edition = "2021"
+description = "Tauri 2 GUI for the GPU trip search tool (Phase 4b)"
+license = "GPL-3.0-or-later"
+
+# The GUI is a thin shell over the Phase 4a engine: it depends on
+# the trip-gpu library (Gpu host + session engine) and trip-core
+# (pattern validation). No search logic lives in this crate.
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+trip-core = { path = "../.." }
+trip-gpu = { path = "../../trip-gpu" }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

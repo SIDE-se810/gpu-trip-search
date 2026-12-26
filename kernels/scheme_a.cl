@@ -1,0 +1,1183 @@
+// Scheme A (10-digit traditional DES crypt trip) OpenCL C kernel —
+// GPU trip search, Phase 3.
+//
+// This is a straight port of the validated CPU reference
+// (src/des_crypt.rs + trip_core::scheme_a_salt in src/lib.rs); the
+// Phase 0 test vectors (files/test-vectors.md) are the ultimate judge,
+// via the host-side dump cross-checks against trip-core.
+//
+// Counter -> key mapping is identical to trip_core::keymap
+// (src/keymap.rs): charset "0-9A-Za-z" in that order, the counter is a
+// base-62 number whose least significant digit is the LAST key char.
+// Scheme A keys are exactly 8 bytes.
+//
+// Two implementations live in this file:
+//   *_a        : straight bit-by-bit port of the CPU code.
+//   *_a_fast   : SP-table Feistel (E-expansion byte tables + combined
+//                S-box/P tables). Same inputs, same outputs; the host
+//                cross-checks both against trip-core.
+
+#define CHARSET_LEN 62u
+
+// ---------------------------------------------------------------------
+// Shared helpers (same as kernels/scheme_b.cl)
+// ---------------------------------------------------------------------
+
+// Charset order is 0-9, A-Z, a-z (spec section 4.2), computed
+// arithmetically to avoid dynamic indexing into a constant array.
+static uchar digit_char(ulong d) {
+    if (d < 10UL) return (uchar)('0' + d);
+    if (d < 36UL) return (uchar)('A' + (d - 10UL));
+    return (uchar)('a' + (d - 36UL));
+}
+
+static void derive_key(ulong counter, uchar *key) {
+    ulong c = counter;
+    for (int i = 7; i >= 0; --i) {
+        key[i] = digit_char(c % CHARSET_LEN);
+        c /= CHARSET_LEN;
+    }
+}
+
+// ---------------------------------------------------------------------
+// Salt derivation — exact port of trip_core::scheme_a_salt.
+// The kernel only ever sees 8-byte keys, so the "key + H." padding
+// rule reduces to key[1], key[2] (the padded bytes only surface for
+// keys shorter than 3 bytes, which never occur here; the explicit-key
+// dump path pads short keys with NUL bytes on the host, and NUL bytes
+// at positions >= 3 do not affect the salt or the DES key schedule).
+// ---------------------------------------------------------------------
+
+static uchar normalise_salt_byte(uchar b) {
+    if (b < 0x2E || b > 0x7A) b = (uchar)'.';
+    if (b >= (uchar)':' && b <= (uchar)'@') {
+        b = (uchar)('A' + (b - (uchar)':'));
+    } else if (b >= (uchar)'[' && b <= (uchar)'`') {
+        b = (uchar)('a' + (b - (uchar)'['));
+    }
+    return b;
+}
+
+static void derive_salt(const uchar *key, uchar *salt) {
+    salt[0] = normalise_salt_byte(key[1]);
+    salt[1] = normalise_salt_byte(key[2]);
+}
+
+// crypt(3) alphabet "./0-9A-Za-z": index <-> char, arithmetically.
+static uint alpha_index(uchar c) {
+    if (c == (uchar)'.') return 0u;
+    if (c == (uchar)'/') return 1u;
+    if (c >= (uchar)'0' && c <= (uchar)'9') return (uint)(c - (uchar)'0') + 2u;
+    if (c >= (uchar)'A' && c <= (uchar)'Z') return (uint)(c - (uchar)'A') + 12u;
+    return (uint)(c - (uchar)'a') + 38u;
+}
+
+static uchar alpha_char(uint idx) {
+    idx &= 63u;
+    if (idx == 0u) return (uchar)'.';
+    if (idx == 1u) return (uchar)'/';
+    if (idx < 12u) return (uchar)('0' + (idx - 2u));
+    if (idx < 38u) return (uchar)('A' + (idx - 12u));
+    return (uchar)('a' + (idx - 38u));
+}
+
+// The 64-bit DES key integer: low 7 bits of each of the 8 key bytes,
+// each followed by a zero parity bit (port of key_to_u64).
+static ulong key_to_u64(const uchar *key) {
+    ulong v = 0;
+    for (uint i = 0; i < 8; i++) {
+        v |= (ulong)(key[i] & 0x7F) << (57 - 8 * i);
+    }
+    return v;
+}
+
+// Trip = last 10 chars of the 13-char crypt output (port of the
+// encoding loop in des_crypt::crypt, dropping the 2 salt chars and
+// the first encoded char).
+static void trip10(ulong result, uchar *out) {
+    for (uint t = 0; t < 9; t++) {
+        out[t] = alpha_char((uint)((result >> (52 - 6 * t)) & 63UL));
+    }
+    out[9] = alpha_char((uint)((result & 0xFUL) << 2));
+}
+
+// ---------------------------------------------------------------------
+// DES tables (identical values to src/des_crypt.rs, FIPS 46-3)
+// ---------------------------------------------------------------------
+
+__constant uchar IP_T[64] = {
+    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4,
+    62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
+    57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3,
+    61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+};
+
+__constant uchar FP_T[64] = {
+    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31,
+    38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
+    36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
+    34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
+};
+
+__constant uchar E_T[48] = {
+    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9,
+    8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17,
+    16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25,
+    24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
+};
+
+__constant uchar P_T[32] = {
+    16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26,
+    5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9,
+    19, 13, 30, 6, 22, 11, 4, 25,
+};
+
+__constant uchar PC1_T[56] = {
+    57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18,
+    10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
+    63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22,
+    14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
+};
+
+__constant uchar PC2_T[48] = {
+    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10,
+    23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2,
+    41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48,
+    44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+};
+
+__constant uchar ROT_T[16] = {
+    1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1,
+};
+
+__constant uchar SBOX_T[8][64] = {
+    {
+        14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7,
+        0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8,
+        4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0,
+        15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13,
+    },
+    {
+        15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10,
+        3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5,
+        0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15,
+        13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9,
+    },
+    {
+        10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8,
+        13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1,
+        13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7,
+        1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12,
+    },
+    {
+        7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15,
+        13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9,
+        10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4,
+        3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14,
+    },
+    {
+        2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9,
+        14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6,
+        4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14,
+        11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3,
+    },
+    {
+        12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11,
+        10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8,
+        9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6,
+        4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13,
+    },
+    {
+        4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1,
+        13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6,
+        1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2,
+        6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
+    },
+    {
+        13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7,
+        1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2,
+        7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8,
+        2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11,
+    },
+};
+
+// ---------------------------------------------------------------------
+// Straight port of src/des_crypt.rs
+// ---------------------------------------------------------------------
+
+// Generic bit permutation: table holds 1-based bit positions counted
+// from the most-significant bit of an inbits-wide value (FIPS style).
+static ulong permute(ulong block, __constant const uchar *table,
+                     uint n, uint inbits) {
+    ulong out = 0;
+    for (uint i = 0; i < n; i++) {
+        out = (out << 1) | ((block >> (inbits - (uint)table[i])) & 1UL);
+    }
+    return out;
+}
+
+static void subkeys(ulong key64, ulong *subs) {
+    ulong k56 = permute(key64, PC1_T, 56, 64);
+    uint c = (uint)((k56 >> 28) & 0x0FFFFFFFUL);
+    uint d = (uint)(k56 & 0x0FFFFFFFUL);
+    for (uint i = 0; i < 16; i++) {
+        uint rot = ROT_T[i];
+        c = ((c << rot) | (c >> (28 - rot))) & 0x0FFFFFFFu;
+        d = ((d << rot) | (d >> (28 - rot))) & 0x0FFFFFFFu;
+        subs[i] = permute(((ulong)c << 28) | (ulong)d, PC2_T, 48, 56);
+    }
+}
+
+static uint feistel(uint r, ulong subkey, uint salt) {
+    ulong e = permute((ulong)r, E_T, 48, 32);
+    // crypt(3) salt perturbation: if bit i of the salt is set, swap
+    // bits i and i+24 of the E-box output (positions counted from the
+    // MSB of the 48-bit value). Faithful port of the CPU loop over
+    // the full 24-bit range; our salts are 12-bit so bits 12..23 of
+    // the salt are always zero.
+    for (uint i = 0; i < 24; i++) {
+        if ((salt >> i) & 1u) {
+            uint p1 = 47 - i;
+            uint p2 = 47 - (i + 24);
+            ulong b1 = (e >> p1) & 1UL;
+            ulong b2 = (e >> p2) & 1UL;
+            e = (e & ~(1UL << p1) & ~(1UL << p2)) | (b2 << p1) | (b1 << p2);
+        }
+    }
+    ulong x = e ^ subkey;
+    uint out = 0;
+    for (uint i = 0; i < 8; i++) {
+        uint six = (uint)((x >> (42 - 6 * i)) & 0x3FUL);
+        uint row = ((six & 0x20u) >> 4) | (six & 1u);
+        uint col = (six >> 1) & 0xFu;
+        out = (out << 4) | (uint)SBOX_T[i][row * 16 + col];
+    }
+    return (uint)permute((ulong)out, P_T, 32, 32);
+}
+
+// 25 chained DES passes over the zero block (UFC chaining: IP/FP
+// cancel between passes, leaving an L/R swap).
+static ulong des_crypt_block(ulong key64, uint salt) {
+    ulong subs[16];
+    subkeys(key64, subs);
+    ulong b = permute(0UL, IP_T, 64, 64);
+    uint l = (uint)(b >> 32);
+    uint r = (uint)b;
+    for (uint pass = 0; pass < 25; pass++) {
+        for (uint i = 0; i < 16; i++) {
+            uint new_r = l ^ feistel(r, subs[i], salt);
+            l = r;
+            r = new_r;
+        }
+        if (pass + 1 != 25) {
+            uint t = l; l = r; r = t;
+        }
+    }
+    return permute(((ulong)r << 32) | (ulong)l, FP_T, 64, 64);
+}
+
+// Full scheme A trip for one explicit 8-byte key.
+static void compute_trip_key(const uchar *key, uchar *trip_out) {
+    uchar salt[2];
+    derive_salt(key, salt);
+    uint salt_value = alpha_index(salt[0]) + 64u * alpha_index(salt[1]);
+    ulong result = des_crypt_block(key_to_u64(key), salt_value);
+    trip10(result, trip_out);
+}
+
+static void compute_trip(ulong counter, uchar *trip_out) {
+    uchar key[8];
+    derive_key(counter, key);
+    compute_trip_key(key, trip_out);
+}
+
+// ---------------------------------------------------------------------
+// Kernels (straight port)
+// ---------------------------------------------------------------------
+
+// Search: each work item handles counter = start + global_id.
+// A position matches when mask[i] == 0 or trip[i] == expected[i].
+// Matching counters are appended to hits[] via the atomic counter in
+// hit_count[0]; appends beyond capacity are counted but not stored.
+kernel void search_a(global ulong *hits,
+                     global uint *hit_count,
+                     ulong start,
+                     global const uchar *expected,
+                     global const uchar *mask,
+                     uint capacity) {
+    ulong counter = start + (ulong)get_global_id(0);
+    uchar trip[10];
+    compute_trip(counter, trip);
+    for (uint i = 0; i < 10; i++) {
+        if (mask[i] != 0 && trip[i] != expected[i]) {
+            return;
+        }
+    }
+    uint slot = atomic_inc(hit_count);
+    if (slot < capacity) {
+        hits[slot] = counter;
+    }
+}
+
+// Dump: write the 10-char trip for each counter in counters[] to
+// out_trips (n * 10 bytes), for CPU cross-checking.
+kernel void dump_a(global const ulong *counters,
+                   global uchar *out_trips) {
+    size_t gid = get_global_id(0);
+    uchar trip[10];
+    compute_trip(counters[gid], trip);
+    for (uint i = 0; i < 10; i++) {
+        out_trips[gid * 10 + i] = trip[i];
+    }
+}
+
+// Dump by explicit key: keys[] holds n keys of exactly 8 bytes each;
+// short keys are NUL-padded by the host (equivalent to truncation /
+// zero padding in the reference, and NULs at positions >= 3 affect
+// neither the salt nor the key schedule).
+kernel void dump_a_keys(global const uchar *keys,
+                        global uchar *out_trips) {
+    size_t gid = get_global_id(0);
+    uchar key[8];
+    for (uint i = 0; i < 8; i++) {
+        key[i] = keys[gid * 8 + i];
+    }
+    uchar trip[10];
+    compute_trip_key(key, trip);
+    for (uint i = 0; i < 10; i++) {
+        out_trips[gid * 10 + i] = trip[i];
+    }
+}
+
+// ---------------------------------------------------------------------
+// Optimised Feistel: SP tables (Phase 3 optimisation pass)
+//
+// f(R, K, salt) is computed as XOR_j SP_T[j][group_j], where group_j
+// is the j-th 6-bit group of the salt-perturbed E expansion XORed
+// with the subkey. The E expansion is assembled from ET_T byte
+// tables; the salt perturbation swaps bits (47-i) and (23-i) of the
+// 48-bit expansion for each set salt bit i (only set bits are
+// visited; equivalent to the straight port's 24-iteration loop
+// because our salts are 12-bit). Subkeys and IP/FP still use the
+// bit-by-bit permute() above — they run once per crypt, not per
+// round. Tables were generated from src/des_crypt.rs by a script and
+// the table Feistel was validated against the bit-by-bit Feistel on
+// 20,000 random (R, subkey, salt) triples before first GPU use.
+// ---------------------------------------------------------------------
+
+// SP tables: SP[j][x] is the P-permuted S-box j output for
+// 6-bit input x, generated from src/des_crypt.rs tables by
+// a script and validated against the bit-by-bit Feistel
+// (20,000 random (R, subkey, salt) triples, 0 mismatches).
+__constant uint SP_T[8][64] = {
+    0x00808200u, 0x00000000u, 0x00008000u, 0x00808202u,
+    0x00808002u, 0x00008202u, 0x00000002u, 0x00008000u,
+    0x00000200u, 0x00808200u, 0x00808202u, 0x00000200u,
+    0x00800202u, 0x00808002u, 0x00800000u, 0x00000002u,
+    0x00000202u, 0x00800200u, 0x00800200u, 0x00008200u,
+    0x00008200u, 0x00808000u, 0x00808000u, 0x00800202u,
+    0x00008002u, 0x00800002u, 0x00800002u, 0x00008002u,
+    0x00000000u, 0x00000202u, 0x00008202u, 0x00800000u,
+    0x00008000u, 0x00808202u, 0x00000002u, 0x00808000u,
+    0x00808200u, 0x00800000u, 0x00800000u, 0x00000200u,
+    0x00808002u, 0x00008000u, 0x00008200u, 0x00800002u,
+    0x00000200u, 0x00000002u, 0x00800202u, 0x00008202u,
+    0x00808202u, 0x00008002u, 0x00808000u, 0x00800202u,
+    0x00800002u, 0x00000202u, 0x00008202u, 0x00808200u,
+    0x00000202u, 0x00800200u, 0x00800200u, 0x00000000u,
+    0x00008002u, 0x00008200u, 0x00000000u, 0x00808002u,
+    0x40084010u, 0x40004000u, 0x00004000u, 0x00084010u,
+    0x00080000u, 0x00000010u, 0x40080010u, 0x40004010u,
+    0x40000010u, 0x40084010u, 0x40084000u, 0x40000000u,
+    0x40004000u, 0x00080000u, 0x00000010u, 0x40080010u,
+    0x00084000u, 0x00080010u, 0x40004010u, 0x00000000u,
+    0x40000000u, 0x00004000u, 0x00084010u, 0x40080000u,
+    0x00080010u, 0x40000010u, 0x00000000u, 0x00084000u,
+    0x00004010u, 0x40084000u, 0x40080000u, 0x00004010u,
+    0x00000000u, 0x00084010u, 0x40080010u, 0x00080000u,
+    0x40004010u, 0x40080000u, 0x40084000u, 0x00004000u,
+    0x40080000u, 0x40004000u, 0x00000010u, 0x40084010u,
+    0x00084010u, 0x00000010u, 0x00004000u, 0x40000000u,
+    0x00004010u, 0x40084000u, 0x00080000u, 0x40000010u,
+    0x00080010u, 0x40004010u, 0x40000010u, 0x00080010u,
+    0x00084000u, 0x00000000u, 0x40004000u, 0x00004010u,
+    0x40000000u, 0x40080010u, 0x40084010u, 0x00084000u,
+    0x00000104u, 0x04010100u, 0x00000000u, 0x04010004u,
+    0x04000100u, 0x00000000u, 0x00010104u, 0x04000100u,
+    0x00010004u, 0x04000004u, 0x04000004u, 0x00010000u,
+    0x04010104u, 0x00010004u, 0x04010000u, 0x00000104u,
+    0x04000000u, 0x00000004u, 0x04010100u, 0x00000100u,
+    0x00010100u, 0x04010000u, 0x04010004u, 0x00010104u,
+    0x04000104u, 0x00010100u, 0x00010000u, 0x04000104u,
+    0x00000004u, 0x04010104u, 0x00000100u, 0x04000000u,
+    0x04010100u, 0x04000000u, 0x00010004u, 0x00000104u,
+    0x00010000u, 0x04010100u, 0x04000100u, 0x00000000u,
+    0x00000100u, 0x00010004u, 0x04010104u, 0x04000100u,
+    0x04000004u, 0x00000100u, 0x00000000u, 0x04010004u,
+    0x04000104u, 0x00010000u, 0x04000000u, 0x04010104u,
+    0x00000004u, 0x00010104u, 0x00010100u, 0x04000004u,
+    0x04010000u, 0x04000104u, 0x00000104u, 0x04010000u,
+    0x00010104u, 0x00000004u, 0x04010004u, 0x00010100u,
+    0x80401000u, 0x80001040u, 0x80001040u, 0x00000040u,
+    0x00401040u, 0x80400040u, 0x80400000u, 0x80001000u,
+    0x00000000u, 0x00401000u, 0x00401000u, 0x80401040u,
+    0x80000040u, 0x00000000u, 0x00400040u, 0x80400000u,
+    0x80000000u, 0x00001000u, 0x00400000u, 0x80401000u,
+    0x00000040u, 0x00400000u, 0x80001000u, 0x00001040u,
+    0x80400040u, 0x80000000u, 0x00001040u, 0x00400040u,
+    0x00001000u, 0x00401040u, 0x80401040u, 0x80000040u,
+    0x00400040u, 0x80400000u, 0x00401000u, 0x80401040u,
+    0x80000040u, 0x00000000u, 0x00000000u, 0x00401000u,
+    0x00001040u, 0x00400040u, 0x80400040u, 0x80000000u,
+    0x80401000u, 0x80001040u, 0x80001040u, 0x00000040u,
+    0x80401040u, 0x80000040u, 0x80000000u, 0x00001000u,
+    0x80400000u, 0x80001000u, 0x00401040u, 0x80400040u,
+    0x80001000u, 0x00001040u, 0x00400000u, 0x80401000u,
+    0x00000040u, 0x00400000u, 0x00001000u, 0x00401040u,
+    0x00000080u, 0x01040080u, 0x01040000u, 0x21000080u,
+    0x00040000u, 0x00000080u, 0x20000000u, 0x01040000u,
+    0x20040080u, 0x00040000u, 0x01000080u, 0x20040080u,
+    0x21000080u, 0x21040000u, 0x00040080u, 0x20000000u,
+    0x01000000u, 0x20040000u, 0x20040000u, 0x00000000u,
+    0x20000080u, 0x21040080u, 0x21040080u, 0x01000080u,
+    0x21040000u, 0x20000080u, 0x00000000u, 0x21000000u,
+    0x01040080u, 0x01000000u, 0x21000000u, 0x00040080u,
+    0x00040000u, 0x21000080u, 0x00000080u, 0x01000000u,
+    0x20000000u, 0x01040000u, 0x21000080u, 0x20040080u,
+    0x01000080u, 0x20000000u, 0x21040000u, 0x01040080u,
+    0x20040080u, 0x00000080u, 0x01000000u, 0x21040000u,
+    0x21040080u, 0x00040080u, 0x21000000u, 0x21040080u,
+    0x01040000u, 0x00000000u, 0x20040000u, 0x21000000u,
+    0x00040080u, 0x01000080u, 0x20000080u, 0x00040000u,
+    0x00000000u, 0x20040000u, 0x01040080u, 0x20000080u,
+    0x10000008u, 0x10200000u, 0x00002000u, 0x10202008u,
+    0x10200000u, 0x00000008u, 0x10202008u, 0x00200000u,
+    0x10002000u, 0x00202008u, 0x00200000u, 0x10000008u,
+    0x00200008u, 0x10002000u, 0x10000000u, 0x00002008u,
+    0x00000000u, 0x00200008u, 0x10002008u, 0x00002000u,
+    0x00202000u, 0x10002008u, 0x00000008u, 0x10200008u,
+    0x10200008u, 0x00000000u, 0x00202008u, 0x10202000u,
+    0x00002008u, 0x00202000u, 0x10202000u, 0x10000000u,
+    0x10002000u, 0x00000008u, 0x10200008u, 0x00202000u,
+    0x10202008u, 0x00200000u, 0x00002008u, 0x10000008u,
+    0x00200000u, 0x10002000u, 0x10000000u, 0x00002008u,
+    0x10000008u, 0x10202008u, 0x00202000u, 0x10200000u,
+    0x00202008u, 0x10202000u, 0x00000000u, 0x10200008u,
+    0x00000008u, 0x00002000u, 0x10200000u, 0x00202008u,
+    0x00002000u, 0x00200008u, 0x10002008u, 0x00000000u,
+    0x10202000u, 0x10000000u, 0x00200008u, 0x10002008u,
+    0x00100000u, 0x02100001u, 0x02000401u, 0x00000000u,
+    0x00000400u, 0x02000401u, 0x00100401u, 0x02100400u,
+    0x02100401u, 0x00100000u, 0x00000000u, 0x02000001u,
+    0x00000001u, 0x02000000u, 0x02100001u, 0x00000401u,
+    0x02000400u, 0x00100401u, 0x00100001u, 0x02000400u,
+    0x02000001u, 0x02100000u, 0x02100400u, 0x00100001u,
+    0x02100000u, 0x00000400u, 0x00000401u, 0x02100401u,
+    0x00100400u, 0x00000001u, 0x02000000u, 0x00100400u,
+    0x02000000u, 0x00100400u, 0x00100000u, 0x02000401u,
+    0x02000401u, 0x02100001u, 0x02100001u, 0x00000001u,
+    0x00100001u, 0x02000000u, 0x02000400u, 0x00100000u,
+    0x02100400u, 0x00000401u, 0x00100401u, 0x02100400u,
+    0x00000401u, 0x02000001u, 0x02100401u, 0x02100000u,
+    0x00100400u, 0x00000000u, 0x00000001u, 0x02100401u,
+    0x00000000u, 0x00100401u, 0x02100000u, 0x00000400u,
+    0x02000001u, 0x02000400u, 0x00000400u, 0x00100001u,
+    0x08000820u, 0x00000800u, 0x00020000u, 0x08020820u,
+    0x08000000u, 0x08000820u, 0x00000020u, 0x08000000u,
+    0x00020020u, 0x08020000u, 0x08020820u, 0x00020800u,
+    0x08020800u, 0x00020820u, 0x00000800u, 0x00000020u,
+    0x08020000u, 0x08000020u, 0x08000800u, 0x00000820u,
+    0x00020800u, 0x00020020u, 0x08020020u, 0x08020800u,
+    0x00000820u, 0x00000000u, 0x00000000u, 0x08020020u,
+    0x08000020u, 0x08000800u, 0x00020820u, 0x00020000u,
+    0x00020820u, 0x00020000u, 0x08020800u, 0x00000800u,
+    0x00000020u, 0x08020020u, 0x00000800u, 0x00020820u,
+    0x08000800u, 0x00000020u, 0x08000020u, 0x08020000u,
+    0x08020020u, 0x08000000u, 0x00020000u, 0x08000820u,
+    0x00000000u, 0x08020820u, 0x00020020u, 0x08000020u,
+    0x08020000u, 0x08000800u, 0x08000820u, 0x00000000u,
+    0x08020820u, 0x00020800u, 0x00020800u, 0x00000820u,
+    0x00000820u, 0x00020020u, 0x08000000u, 0x08020800u,
+};
+
+// ET tables: ET[b][v] is the contribution of byte b (0 = MSB)
+// of R to the 48-bit E expansion, generated the same way.
+__constant ulong ET_T[4][256] = {
+    0x000000000000UL, 0x002800000000UL,
+    0x004000000000UL, 0x006800000000UL,
+    0x008000000000UL, 0x00A800000000UL,
+    0x00C000000000UL, 0x00E800000000UL,
+    0x050000000000UL, 0x052800000000UL,
+    0x054000000000UL, 0x056800000000UL,
+    0x058000000000UL, 0x05A800000000UL,
+    0x05C000000000UL, 0x05E800000000UL,
+    0x0A0000000000UL, 0x0A2800000000UL,
+    0x0A4000000000UL, 0x0A6800000000UL,
+    0x0A8000000000UL, 0x0AA800000000UL,
+    0x0AC000000000UL, 0x0AE800000000UL,
+    0x0F0000000000UL, 0x0F2800000000UL,
+    0x0F4000000000UL, 0x0F6800000000UL,
+    0x0F8000000000UL, 0x0FA800000000UL,
+    0x0FC000000000UL, 0x0FE800000000UL,
+    0x100000000000UL, 0x102800000000UL,
+    0x104000000000UL, 0x106800000000UL,
+    0x108000000000UL, 0x10A800000000UL,
+    0x10C000000000UL, 0x10E800000000UL,
+    0x150000000000UL, 0x152800000000UL,
+    0x154000000000UL, 0x156800000000UL,
+    0x158000000000UL, 0x15A800000000UL,
+    0x15C000000000UL, 0x15E800000000UL,
+    0x1A0000000000UL, 0x1A2800000000UL,
+    0x1A4000000000UL, 0x1A6800000000UL,
+    0x1A8000000000UL, 0x1AA800000000UL,
+    0x1AC000000000UL, 0x1AE800000000UL,
+    0x1F0000000000UL, 0x1F2800000000UL,
+    0x1F4000000000UL, 0x1F6800000000UL,
+    0x1F8000000000UL, 0x1FA800000000UL,
+    0x1FC000000000UL, 0x1FE800000000UL,
+    0x200000000000UL, 0x202800000000UL,
+    0x204000000000UL, 0x206800000000UL,
+    0x208000000000UL, 0x20A800000000UL,
+    0x20C000000000UL, 0x20E800000000UL,
+    0x250000000000UL, 0x252800000000UL,
+    0x254000000000UL, 0x256800000000UL,
+    0x258000000000UL, 0x25A800000000UL,
+    0x25C000000000UL, 0x25E800000000UL,
+    0x2A0000000000UL, 0x2A2800000000UL,
+    0x2A4000000000UL, 0x2A6800000000UL,
+    0x2A8000000000UL, 0x2AA800000000UL,
+    0x2AC000000000UL, 0x2AE800000000UL,
+    0x2F0000000000UL, 0x2F2800000000UL,
+    0x2F4000000000UL, 0x2F6800000000UL,
+    0x2F8000000000UL, 0x2FA800000000UL,
+    0x2FC000000000UL, 0x2FE800000000UL,
+    0x300000000000UL, 0x302800000000UL,
+    0x304000000000UL, 0x306800000000UL,
+    0x308000000000UL, 0x30A800000000UL,
+    0x30C000000000UL, 0x30E800000000UL,
+    0x350000000000UL, 0x352800000000UL,
+    0x354000000000UL, 0x356800000000UL,
+    0x358000000000UL, 0x35A800000000UL,
+    0x35C000000000UL, 0x35E800000000UL,
+    0x3A0000000000UL, 0x3A2800000000UL,
+    0x3A4000000000UL, 0x3A6800000000UL,
+    0x3A8000000000UL, 0x3AA800000000UL,
+    0x3AC000000000UL, 0x3AE800000000UL,
+    0x3F0000000000UL, 0x3F2800000000UL,
+    0x3F4000000000UL, 0x3F6800000000UL,
+    0x3F8000000000UL, 0x3FA800000000UL,
+    0x3FC000000000UL, 0x3FE800000000UL,
+    0x400000000001UL, 0x402800000001UL,
+    0x404000000001UL, 0x406800000001UL,
+    0x408000000001UL, 0x40A800000001UL,
+    0x40C000000001UL, 0x40E800000001UL,
+    0x450000000001UL, 0x452800000001UL,
+    0x454000000001UL, 0x456800000001UL,
+    0x458000000001UL, 0x45A800000001UL,
+    0x45C000000001UL, 0x45E800000001UL,
+    0x4A0000000001UL, 0x4A2800000001UL,
+    0x4A4000000001UL, 0x4A6800000001UL,
+    0x4A8000000001UL, 0x4AA800000001UL,
+    0x4AC000000001UL, 0x4AE800000001UL,
+    0x4F0000000001UL, 0x4F2800000001UL,
+    0x4F4000000001UL, 0x4F6800000001UL,
+    0x4F8000000001UL, 0x4FA800000001UL,
+    0x4FC000000001UL, 0x4FE800000001UL,
+    0x500000000001UL, 0x502800000001UL,
+    0x504000000001UL, 0x506800000001UL,
+    0x508000000001UL, 0x50A800000001UL,
+    0x50C000000001UL, 0x50E800000001UL,
+    0x550000000001UL, 0x552800000001UL,
+    0x554000000001UL, 0x556800000001UL,
+    0x558000000001UL, 0x55A800000001UL,
+    0x55C000000001UL, 0x55E800000001UL,
+    0x5A0000000001UL, 0x5A2800000001UL,
+    0x5A4000000001UL, 0x5A6800000001UL,
+    0x5A8000000001UL, 0x5AA800000001UL,
+    0x5AC000000001UL, 0x5AE800000001UL,
+    0x5F0000000001UL, 0x5F2800000001UL,
+    0x5F4000000001UL, 0x5F6800000001UL,
+    0x5F8000000001UL, 0x5FA800000001UL,
+    0x5FC000000001UL, 0x5FE800000001UL,
+    0x600000000001UL, 0x602800000001UL,
+    0x604000000001UL, 0x606800000001UL,
+    0x608000000001UL, 0x60A800000001UL,
+    0x60C000000001UL, 0x60E800000001UL,
+    0x650000000001UL, 0x652800000001UL,
+    0x654000000001UL, 0x656800000001UL,
+    0x658000000001UL, 0x65A800000001UL,
+    0x65C000000001UL, 0x65E800000001UL,
+    0x6A0000000001UL, 0x6A2800000001UL,
+    0x6A4000000001UL, 0x6A6800000001UL,
+    0x6A8000000001UL, 0x6AA800000001UL,
+    0x6AC000000001UL, 0x6AE800000001UL,
+    0x6F0000000001UL, 0x6F2800000001UL,
+    0x6F4000000001UL, 0x6F6800000001UL,
+    0x6F8000000001UL, 0x6FA800000001UL,
+    0x6FC000000001UL, 0x6FE800000001UL,
+    0x700000000001UL, 0x702800000001UL,
+    0x704000000001UL, 0x706800000001UL,
+    0x708000000001UL, 0x70A800000001UL,
+    0x70C000000001UL, 0x70E800000001UL,
+    0x750000000001UL, 0x752800000001UL,
+    0x754000000001UL, 0x756800000001UL,
+    0x758000000001UL, 0x75A800000001UL,
+    0x75C000000001UL, 0x75E800000001UL,
+    0x7A0000000001UL, 0x7A2800000001UL,
+    0x7A4000000001UL, 0x7A6800000001UL,
+    0x7A8000000001UL, 0x7AA800000001UL,
+    0x7AC000000001UL, 0x7AE800000001UL,
+    0x7F0000000001UL, 0x7F2800000001UL,
+    0x7F4000000001UL, 0x7F6800000001UL,
+    0x7F8000000001UL, 0x7FA800000001UL,
+    0x7FC000000001UL, 0x7FE800000001UL,
+    0x000000000000UL, 0x000002800000UL,
+    0x000004000000UL, 0x000006800000UL,
+    0x000008000000UL, 0x00000A800000UL,
+    0x00000C000000UL, 0x00000E800000UL,
+    0x000050000000UL, 0x000052800000UL,
+    0x000054000000UL, 0x000056800000UL,
+    0x000058000000UL, 0x00005A800000UL,
+    0x00005C000000UL, 0x00005E800000UL,
+    0x0000A0000000UL, 0x0000A2800000UL,
+    0x0000A4000000UL, 0x0000A6800000UL,
+    0x0000A8000000UL, 0x0000AA800000UL,
+    0x0000AC000000UL, 0x0000AE800000UL,
+    0x0000F0000000UL, 0x0000F2800000UL,
+    0x0000F4000000UL, 0x0000F6800000UL,
+    0x0000F8000000UL, 0x0000FA800000UL,
+    0x0000FC000000UL, 0x0000FE800000UL,
+    0x000100000000UL, 0x000102800000UL,
+    0x000104000000UL, 0x000106800000UL,
+    0x000108000000UL, 0x00010A800000UL,
+    0x00010C000000UL, 0x00010E800000UL,
+    0x000150000000UL, 0x000152800000UL,
+    0x000154000000UL, 0x000156800000UL,
+    0x000158000000UL, 0x00015A800000UL,
+    0x00015C000000UL, 0x00015E800000UL,
+    0x0001A0000000UL, 0x0001A2800000UL,
+    0x0001A4000000UL, 0x0001A6800000UL,
+    0x0001A8000000UL, 0x0001AA800000UL,
+    0x0001AC000000UL, 0x0001AE800000UL,
+    0x0001F0000000UL, 0x0001F2800000UL,
+    0x0001F4000000UL, 0x0001F6800000UL,
+    0x0001F8000000UL, 0x0001FA800000UL,
+    0x0001FC000000UL, 0x0001FE800000UL,
+    0x000200000000UL, 0x000202800000UL,
+    0x000204000000UL, 0x000206800000UL,
+    0x000208000000UL, 0x00020A800000UL,
+    0x00020C000000UL, 0x00020E800000UL,
+    0x000250000000UL, 0x000252800000UL,
+    0x000254000000UL, 0x000256800000UL,
+    0x000258000000UL, 0x00025A800000UL,
+    0x00025C000000UL, 0x00025E800000UL,
+    0x0002A0000000UL, 0x0002A2800000UL,
+    0x0002A4000000UL, 0x0002A6800000UL,
+    0x0002A8000000UL, 0x0002AA800000UL,
+    0x0002AC000000UL, 0x0002AE800000UL,
+    0x0002F0000000UL, 0x0002F2800000UL,
+    0x0002F4000000UL, 0x0002F6800000UL,
+    0x0002F8000000UL, 0x0002FA800000UL,
+    0x0002FC000000UL, 0x0002FE800000UL,
+    0x000300000000UL, 0x000302800000UL,
+    0x000304000000UL, 0x000306800000UL,
+    0x000308000000UL, 0x00030A800000UL,
+    0x00030C000000UL, 0x00030E800000UL,
+    0x000350000000UL, 0x000352800000UL,
+    0x000354000000UL, 0x000356800000UL,
+    0x000358000000UL, 0x00035A800000UL,
+    0x00035C000000UL, 0x00035E800000UL,
+    0x0003A0000000UL, 0x0003A2800000UL,
+    0x0003A4000000UL, 0x0003A6800000UL,
+    0x0003A8000000UL, 0x0003AA800000UL,
+    0x0003AC000000UL, 0x0003AE800000UL,
+    0x0003F0000000UL, 0x0003F2800000UL,
+    0x0003F4000000UL, 0x0003F6800000UL,
+    0x0003F8000000UL, 0x0003FA800000UL,
+    0x0003FC000000UL, 0x0003FE800000UL,
+    0x001400000000UL, 0x001402800000UL,
+    0x001404000000UL, 0x001406800000UL,
+    0x001408000000UL, 0x00140A800000UL,
+    0x00140C000000UL, 0x00140E800000UL,
+    0x001450000000UL, 0x001452800000UL,
+    0x001454000000UL, 0x001456800000UL,
+    0x001458000000UL, 0x00145A800000UL,
+    0x00145C000000UL, 0x00145E800000UL,
+    0x0014A0000000UL, 0x0014A2800000UL,
+    0x0014A4000000UL, 0x0014A6800000UL,
+    0x0014A8000000UL, 0x0014AA800000UL,
+    0x0014AC000000UL, 0x0014AE800000UL,
+    0x0014F0000000UL, 0x0014F2800000UL,
+    0x0014F4000000UL, 0x0014F6800000UL,
+    0x0014F8000000UL, 0x0014FA800000UL,
+    0x0014FC000000UL, 0x0014FE800000UL,
+    0x001500000000UL, 0x001502800000UL,
+    0x001504000000UL, 0x001506800000UL,
+    0x001508000000UL, 0x00150A800000UL,
+    0x00150C000000UL, 0x00150E800000UL,
+    0x001550000000UL, 0x001552800000UL,
+    0x001554000000UL, 0x001556800000UL,
+    0x001558000000UL, 0x00155A800000UL,
+    0x00155C000000UL, 0x00155E800000UL,
+    0x0015A0000000UL, 0x0015A2800000UL,
+    0x0015A4000000UL, 0x0015A6800000UL,
+    0x0015A8000000UL, 0x0015AA800000UL,
+    0x0015AC000000UL, 0x0015AE800000UL,
+    0x0015F0000000UL, 0x0015F2800000UL,
+    0x0015F4000000UL, 0x0015F6800000UL,
+    0x0015F8000000UL, 0x0015FA800000UL,
+    0x0015FC000000UL, 0x0015FE800000UL,
+    0x001600000000UL, 0x001602800000UL,
+    0x001604000000UL, 0x001606800000UL,
+    0x001608000000UL, 0x00160A800000UL,
+    0x00160C000000UL, 0x00160E800000UL,
+    0x001650000000UL, 0x001652800000UL,
+    0x001654000000UL, 0x001656800000UL,
+    0x001658000000UL, 0x00165A800000UL,
+    0x00165C000000UL, 0x00165E800000UL,
+    0x0016A0000000UL, 0x0016A2800000UL,
+    0x0016A4000000UL, 0x0016A6800000UL,
+    0x0016A8000000UL, 0x0016AA800000UL,
+    0x0016AC000000UL, 0x0016AE800000UL,
+    0x0016F0000000UL, 0x0016F2800000UL,
+    0x0016F4000000UL, 0x0016F6800000UL,
+    0x0016F8000000UL, 0x0016FA800000UL,
+    0x0016FC000000UL, 0x0016FE800000UL,
+    0x001700000000UL, 0x001702800000UL,
+    0x001704000000UL, 0x001706800000UL,
+    0x001708000000UL, 0x00170A800000UL,
+    0x00170C000000UL, 0x00170E800000UL,
+    0x001750000000UL, 0x001752800000UL,
+    0x001754000000UL, 0x001756800000UL,
+    0x001758000000UL, 0x00175A800000UL,
+    0x00175C000000UL, 0x00175E800000UL,
+    0x0017A0000000UL, 0x0017A2800000UL,
+    0x0017A4000000UL, 0x0017A6800000UL,
+    0x0017A8000000UL, 0x0017AA800000UL,
+    0x0017AC000000UL, 0x0017AE800000UL,
+    0x0017F0000000UL, 0x0017F2800000UL,
+    0x0017F4000000UL, 0x0017F6800000UL,
+    0x0017F8000000UL, 0x0017FA800000UL,
+    0x0017FC000000UL, 0x0017FE800000UL,
+    0x000000000000UL, 0x000000002800UL,
+    0x000000004000UL, 0x000000006800UL,
+    0x000000008000UL, 0x00000000A800UL,
+    0x00000000C000UL, 0x00000000E800UL,
+    0x000000050000UL, 0x000000052800UL,
+    0x000000054000UL, 0x000000056800UL,
+    0x000000058000UL, 0x00000005A800UL,
+    0x00000005C000UL, 0x00000005E800UL,
+    0x0000000A0000UL, 0x0000000A2800UL,
+    0x0000000A4000UL, 0x0000000A6800UL,
+    0x0000000A8000UL, 0x0000000AA800UL,
+    0x0000000AC000UL, 0x0000000AE800UL,
+    0x0000000F0000UL, 0x0000000F2800UL,
+    0x0000000F4000UL, 0x0000000F6800UL,
+    0x0000000F8000UL, 0x0000000FA800UL,
+    0x0000000FC000UL, 0x0000000FE800UL,
+    0x000000100000UL, 0x000000102800UL,
+    0x000000104000UL, 0x000000106800UL,
+    0x000000108000UL, 0x00000010A800UL,
+    0x00000010C000UL, 0x00000010E800UL,
+    0x000000150000UL, 0x000000152800UL,
+    0x000000154000UL, 0x000000156800UL,
+    0x000000158000UL, 0x00000015A800UL,
+    0x00000015C000UL, 0x00000015E800UL,
+    0x0000001A0000UL, 0x0000001A2800UL,
+    0x0000001A4000UL, 0x0000001A6800UL,
+    0x0000001A8000UL, 0x0000001AA800UL,
+    0x0000001AC000UL, 0x0000001AE800UL,
+    0x0000001F0000UL, 0x0000001F2800UL,
+    0x0000001F4000UL, 0x0000001F6800UL,
+    0x0000001F8000UL, 0x0000001FA800UL,
+    0x0000001FC000UL, 0x0000001FE800UL,
+    0x000000200000UL, 0x000000202800UL,
+    0x000000204000UL, 0x000000206800UL,
+    0x000000208000UL, 0x00000020A800UL,
+    0x00000020C000UL, 0x00000020E800UL,
+    0x000000250000UL, 0x000000252800UL,
+    0x000000254000UL, 0x000000256800UL,
+    0x000000258000UL, 0x00000025A800UL,
+    0x00000025C000UL, 0x00000025E800UL,
+    0x0000002A0000UL, 0x0000002A2800UL,
+    0x0000002A4000UL, 0x0000002A6800UL,
+    0x0000002A8000UL, 0x0000002AA800UL,
+    0x0000002AC000UL, 0x0000002AE800UL,
+    0x0000002F0000UL, 0x0000002F2800UL,
+    0x0000002F4000UL, 0x0000002F6800UL,
+    0x0000002F8000UL, 0x0000002FA800UL,
+    0x0000002FC000UL, 0x0000002FE800UL,
+    0x000000300000UL, 0x000000302800UL,
+    0x000000304000UL, 0x000000306800UL,
+    0x000000308000UL, 0x00000030A800UL,
+    0x00000030C000UL, 0x00000030E800UL,
+    0x000000350000UL, 0x000000352800UL,
+    0x000000354000UL, 0x000000356800UL,
+    0x000000358000UL, 0x00000035A800UL,
+    0x00000035C000UL, 0x00000035E800UL,
+    0x0000003A0000UL, 0x0000003A2800UL,
+    0x0000003A4000UL, 0x0000003A6800UL,
+    0x0000003A8000UL, 0x0000003AA800UL,
+    0x0000003AC000UL, 0x0000003AE800UL,
+    0x0000003F0000UL, 0x0000003F2800UL,
+    0x0000003F4000UL, 0x0000003F6800UL,
+    0x0000003F8000UL, 0x0000003FA800UL,
+    0x0000003FC000UL, 0x0000003FE800UL,
+    0x000001400000UL, 0x000001402800UL,
+    0x000001404000UL, 0x000001406800UL,
+    0x000001408000UL, 0x00000140A800UL,
+    0x00000140C000UL, 0x00000140E800UL,
+    0x000001450000UL, 0x000001452800UL,
+    0x000001454000UL, 0x000001456800UL,
+    0x000001458000UL, 0x00000145A800UL,
+    0x00000145C000UL, 0x00000145E800UL,
+    0x0000014A0000UL, 0x0000014A2800UL,
+    0x0000014A4000UL, 0x0000014A6800UL,
+    0x0000014A8000UL, 0x0000014AA800UL,
+    0x0000014AC000UL, 0x0000014AE800UL,
+    0x0000014F0000UL, 0x0000014F2800UL,
+    0x0000014F4000UL, 0x0000014F6800UL,
+    0x0000014F8000UL, 0x0000014FA800UL,
+    0x0000014FC000UL, 0x0000014FE800UL,
+    0x000001500000UL, 0x000001502800UL,
+    0x000001504000UL, 0x000001506800UL,
+    0x000001508000UL, 0x00000150A800UL,
+    0x00000150C000UL, 0x00000150E800UL,
+    0x000001550000UL, 0x000001552800UL,
+    0x000001554000UL, 0x000001556800UL,
+    0x000001558000UL, 0x00000155A800UL,
+    0x00000155C000UL, 0x00000155E800UL,
+    0x0000015A0000UL, 0x0000015A2800UL,
+    0x0000015A4000UL, 0x0000015A6800UL,
+    0x0000015A8000UL, 0x0000015AA800UL,
+    0x0000015AC000UL, 0x0000015AE800UL,
+    0x0000015F0000UL, 0x0000015F2800UL,
+    0x0000015F4000UL, 0x0000015F6800UL,
+    0x0000015F8000UL, 0x0000015FA800UL,
+    0x0000015FC000UL, 0x0000015FE800UL,
+    0x000001600000UL, 0x000001602800UL,
+    0x000001604000UL, 0x000001606800UL,
+    0x000001608000UL, 0x00000160A800UL,
+    0x00000160C000UL, 0x00000160E800UL,
+    0x000001650000UL, 0x000001652800UL,
+    0x000001654000UL, 0x000001656800UL,
+    0x000001658000UL, 0x00000165A800UL,
+    0x00000165C000UL, 0x00000165E800UL,
+    0x0000016A0000UL, 0x0000016A2800UL,
+    0x0000016A4000UL, 0x0000016A6800UL,
+    0x0000016A8000UL, 0x0000016AA800UL,
+    0x0000016AC000UL, 0x0000016AE800UL,
+    0x0000016F0000UL, 0x0000016F2800UL,
+    0x0000016F4000UL, 0x0000016F6800UL,
+    0x0000016F8000UL, 0x0000016FA800UL,
+    0x0000016FC000UL, 0x0000016FE800UL,
+    0x000001700000UL, 0x000001702800UL,
+    0x000001704000UL, 0x000001706800UL,
+    0x000001708000UL, 0x00000170A800UL,
+    0x00000170C000UL, 0x00000170E800UL,
+    0x000001750000UL, 0x000001752800UL,
+    0x000001754000UL, 0x000001756800UL,
+    0x000001758000UL, 0x00000175A800UL,
+    0x00000175C000UL, 0x00000175E800UL,
+    0x0000017A0000UL, 0x0000017A2800UL,
+    0x0000017A4000UL, 0x0000017A6800UL,
+    0x0000017A8000UL, 0x0000017AA800UL,
+    0x0000017AC000UL, 0x0000017AE800UL,
+    0x0000017F0000UL, 0x0000017F2800UL,
+    0x0000017F4000UL, 0x0000017F6800UL,
+    0x0000017F8000UL, 0x0000017FA800UL,
+    0x0000017FC000UL, 0x0000017FE800UL,
+    0x000000000000UL, 0x800000000002UL,
+    0x000000000004UL, 0x800000000006UL,
+    0x000000000008UL, 0x80000000000AUL,
+    0x00000000000CUL, 0x80000000000EUL,
+    0x000000000050UL, 0x800000000052UL,
+    0x000000000054UL, 0x800000000056UL,
+    0x000000000058UL, 0x80000000005AUL,
+    0x00000000005CUL, 0x80000000005EUL,
+    0x0000000000A0UL, 0x8000000000A2UL,
+    0x0000000000A4UL, 0x8000000000A6UL,
+    0x0000000000A8UL, 0x8000000000AAUL,
+    0x0000000000ACUL, 0x8000000000AEUL,
+    0x0000000000F0UL, 0x8000000000F2UL,
+    0x0000000000F4UL, 0x8000000000F6UL,
+    0x0000000000F8UL, 0x8000000000FAUL,
+    0x0000000000FCUL, 0x8000000000FEUL,
+    0x000000000100UL, 0x800000000102UL,
+    0x000000000104UL, 0x800000000106UL,
+    0x000000000108UL, 0x80000000010AUL,
+    0x00000000010CUL, 0x80000000010EUL,
+    0x000000000150UL, 0x800000000152UL,
+    0x000000000154UL, 0x800000000156UL,
+    0x000000000158UL, 0x80000000015AUL,
+    0x00000000015CUL, 0x80000000015EUL,
+    0x0000000001A0UL, 0x8000000001A2UL,
+    0x0000000001A4UL, 0x8000000001A6UL,
+    0x0000000001A8UL, 0x8000000001AAUL,
+    0x0000000001ACUL, 0x8000000001AEUL,
+    0x0000000001F0UL, 0x8000000001F2UL,
+    0x0000000001F4UL, 0x8000000001F6UL,
+    0x0000000001F8UL, 0x8000000001FAUL,
+    0x0000000001FCUL, 0x8000000001FEUL,
+    0x000000000200UL, 0x800000000202UL,
+    0x000000000204UL, 0x800000000206UL,
+    0x000000000208UL, 0x80000000020AUL,
+    0x00000000020CUL, 0x80000000020EUL,
+    0x000000000250UL, 0x800000000252UL,
+    0x000000000254UL, 0x800000000256UL,
+    0x000000000258UL, 0x80000000025AUL,
+    0x00000000025CUL, 0x80000000025EUL,
+    0x0000000002A0UL, 0x8000000002A2UL,
+    0x0000000002A4UL, 0x8000000002A6UL,
+    0x0000000002A8UL, 0x8000000002AAUL,
+    0x0000000002ACUL, 0x8000000002AEUL,
+    0x0000000002F0UL, 0x8000000002F2UL,
+    0x0000000002F4UL, 0x8000000002F6UL,
+    0x0000000002F8UL, 0x8000000002FAUL,
+    0x0000000002FCUL, 0x8000000002FEUL,
+    0x000000000300UL, 0x800000000302UL,
+    0x000000000304UL, 0x800000000306UL,
+    0x000000000308UL, 0x80000000030AUL,
+    0x00000000030CUL, 0x80000000030EUL,
+    0x000000000350UL, 0x800000000352UL,
+    0x000000000354UL, 0x800000000356UL,
+    0x000000000358UL, 0x80000000035AUL,
+    0x00000000035CUL, 0x80000000035EUL,
+    0x0000000003A0UL, 0x8000000003A2UL,
+    0x0000000003A4UL, 0x8000000003A6UL,
+    0x0000000003A8UL, 0x8000000003AAUL,
+    0x0000000003ACUL, 0x8000000003AEUL,
+    0x0000000003F0UL, 0x8000000003F2UL,
+    0x0000000003F4UL, 0x8000000003F6UL,
+    0x0000000003F8UL, 0x8000000003FAUL,
+    0x0000000003FCUL, 0x8000000003FEUL,
+    0x000000001400UL, 0x800000001402UL,
+    0x000000001404UL, 0x800000001406UL,
+    0x000000001408UL, 0x80000000140AUL,
+    0x00000000140CUL, 0x80000000140EUL,
+    0x000000001450UL, 0x800000001452UL,
+    0x000000001454UL, 0x800000001456UL,
+    0x000000001458UL, 0x80000000145AUL,
+    0x00000000145CUL, 0x80000000145EUL,
+    0x0000000014A0UL, 0x8000000014A2UL,
+    0x0000000014A4UL, 0x8000000014A6UL,
+    0x0000000014A8UL, 0x8000000014AAUL,
+    0x0000000014ACUL, 0x8000000014AEUL,
+    0x0000000014F0UL, 0x8000000014F2UL,
+    0x0000000014F4UL, 0x8000000014F6UL,
+    0x0000000014F8UL, 0x8000000014FAUL,
+    0x0000000014FCUL, 0x8000000014FEUL,
+    0x000000001500UL, 0x800000001502UL,
+    0x000000001504UL, 0x800000001506UL,
+    0x000000001508UL, 0x80000000150AUL,
+    0x00000000150CUL, 0x80000000150EUL,
+    0x000000001550UL, 0x800000001552UL,
+    0x000000001554UL, 0x800000001556UL,
+    0x000000001558UL, 0x80000000155AUL,
+    0x00000000155CUL, 0x80000000155EUL,
+    0x0000000015A0UL, 0x8000000015A2UL,
+    0x0000000015A4UL, 0x8000000015A6UL,
+    0x0000000015A8UL, 0x8000000015AAUL,
+    0x0000000015ACUL, 0x8000000015AEUL,
+    0x0000000015F0UL, 0x8000000015F2UL,
+    0x0000000015F4UL, 0x8000000015F6UL,
+    0x0000000015F8UL, 0x8000000015FAUL,
+    0x0000000015FCUL, 0x8000000015FEUL,
+    0x000000001600UL, 0x800000001602UL,
+    0x000000001604UL, 0x800000001606UL,
+    0x000000001608UL, 0x80000000160AUL,
+    0x00000000160CUL, 0x80000000160EUL,
+    0x000000001650UL, 0x800000001652UL,
+    0x000000001654UL, 0x800000001656UL,
+    0x000000001658UL, 0x80000000165AUL,
+    0x00000000165CUL, 0x80000000165EUL,
+    0x0000000016A0UL, 0x8000000016A2UL,
+    0x0000000016A4UL, 0x8000000016A6UL,
+    0x0000000016A8UL, 0x8000000016AAUL,
+    0x0000000016ACUL, 0x8000000016AEUL,
+    0x0000000016F0UL, 0x8000000016F2UL,
+    0x0000000016F4UL, 0x8000000016F6UL,
+    0x0000000016F8UL, 0x8000000016FAUL,
+    0x0000000016FCUL, 0x8000000016FEUL,
+    0x000000001700UL, 0x800000001702UL,
+    0x000000001704UL, 0x800000001706UL,
+    0x000000001708UL, 0x80000000170AUL,
+    0x00000000170CUL, 0x80000000170EUL,
+    0x000000001750UL, 0x800000001752UL,
+    0x000000001754UL, 0x800000001756UL,
+    0x000000001758UL, 0x80000000175AUL,
+    0x00000000175CUL, 0x80000000175EUL,
+    0x0000000017A0UL, 0x8000000017A2UL,
+    0x0000000017A4UL, 0x8000000017A6UL,
+    0x0000000017A8UL, 0x8000000017AAUL,
+    0x0000000017ACUL, 0x8000000017AEUL,
+    0x0000000017F0UL, 0x8000000017F2UL,
+    0x0000000017F4UL, 0x8000000017F6UL,
+    0x0000000017F8UL, 0x8000000017FAUL,
+    0x0000000017FCUL, 0x8000000017FEUL,
+};
+
+static uint feistel_fast(uint r, ulong subkey, uint salt) {
+    ulong e = ET_T[0][(r >> 24) & 0xFFu] | ET_T[1][(r >> 16) & 0xFFu] |
+              ET_T[2][(r >> 8) & 0xFFu] | ET_T[3][r & 0xFFu];
+    uint s = salt;
+    uint i = 0;
+    while (s != 0u) {
+        if (s & 1u) {
+            uint a = 47 - i;
+            uint b = 23 - i;
+            ulong tmp = ((e >> a) ^ (e >> b)) & 1UL;
+            e ^= (tmp << a) | (tmp << b);
+        }
+        s >>= 1;
+        i++;
+    }
+    ulong x = e ^ subkey;
+    uint out = 0;
+    for (uint j = 0; j < 8; j++) {
+        out ^= SP_T[j][(x >> (42 - 6 * j)) & 0x3FUL];
+    }
+    return out;
+}
+
+static ulong des_crypt_block_fast(ulong key64, uint salt) {
+    ulong subs[16];
+    subkeys(key64, subs);
+    ulong b = permute(0UL, IP_T, 64, 64);
+    uint l = (uint)(b >> 32);
+    uint r = (uint)b;
+    for (uint pass = 0; pass < 25; pass++) {
+        for (uint i = 0; i < 16; i++) {
+            uint new_r = l ^ feistel_fast(r, subs[i], salt);
+            l = r;
+            r = new_r;
+        }
+        if (pass + 1 != 25) {
+            uint t = l; l = r; r = t;
+        }
+    }
+    return permute(((ulong)r << 32) | (ulong)l, FP_T, 64, 64);
+}
+
+static void compute_trip_key_fast(const uchar *key, uchar *trip_out) {
+    uchar salt[2];
+    derive_salt(key, salt);
+    uint salt_value = alpha_index(salt[0]) + 64u * alpha_index(salt[1]);
+    ulong result = des_crypt_block_fast(key_to_u64(key), salt_value);
+    trip10(result, trip_out);
+}
+
+static void compute_trip_fast(ulong counter, uchar *trip_out) {
+    uchar key[8];
+    derive_key(counter, key);
+    compute_trip_key_fast(key, trip_out);
+}
+
+// ---------------------------------------------------------------------
+// Kernels (optimised)
+// ---------------------------------------------------------------------
+
+kernel void search_a_fast(global ulong *hits,
+                          global uint *hit_count,
+                          ulong start,
+                          global const uchar *expected,
+                          global const uchar *mask,
+                          uint capacity) {
+    ulong counter = start + (ulong)get_global_id(0);
+    uchar trip[10];
+    compute_trip_fast(counter, trip);
+    for (uint i = 0; i < 10; i++) {
+        if (mask[i] != 0 && trip[i] != expected[i]) {
+            return;
+        }
+    }
+    uint slot = atomic_inc(hit_count);
+    if (slot < capacity) {
+        hits[slot] = counter;
+    }
+}
+
+kernel void dump_a_fast(global const ulong *counters,
+                        global uchar *out_trips) {
+    size_t gid = get_global_id(0);
+    uchar trip[10];
+    compute_trip_fast(counters[gid], trip);
+    for (uint i = 0; i < 10; i++) {
+        out_trips[gid * 10 + i] = trip[i];
+    }
+}
+
+kernel void dump_a_keys_fast(global const uchar *keys,
+                             global uchar *out_trips) {
+    size_t gid = get_global_id(0);
+    uchar key[8];
+    for (uint i = 0; i < 8; i++) {
+        key[i] = keys[gid * 8 + i];
+    }
+    uchar trip[10];
+    compute_trip_key_fast(key, trip);
+    for (uint i = 0; i < 10; i++) {
+        out_trips[gid * 10 + i] = trip[i];
+    }
+}
+
+// ---------------------------------------------------------------------
+// Multi-pattern search (Phase 4a), SP-table fast variant only (the
+// session engine uses the fast kernel; the straight port remains as
+// the verify-a reference). Pattern form is trip_core::pattern's
+// compiled form: anchor code (0 substring, 1 prefix, 2 suffix,
+// 3 both), length, and per-position 64-bit masks over the trip
+// alphabet ('.'=bit0, '/'=bit1, '0'-'9'=bits2-11, 'A'-'Z'=bits12-37,
+// 'a'-'z'=bits38-63), flattened pattern-major with stride 10.
+// A counter is recorded once per matching pattern, with the
+// pattern index in hit_pat[].
+// ---------------------------------------------------------------------
+
+static int pattern_matches_a(const uchar *trip, uint anchor, uint plen,
+                             global const ulong *masks) {
+    if (plen > 10u) return 0;
+    uint first_off, last_off;
+    switch (anchor) {
+        case 1:  first_off = 0; last_off = 0; break;
+        case 2:  first_off = 10u - plen; last_off = first_off; break;
+        case 3:
+            if (plen != 10u) return 0;
+            first_off = 0; last_off = 0; break;
+        default: first_off = 0; last_off = 10u - plen; break;
+    }
+    for (uint off = first_off; off <= last_off; off++) {
+        int ok = 1;
+        for (uint j = 0; j < plen; j++) {
+            if (((masks[j] >> alpha_index(trip[off + j])) & 1UL) == 0UL) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+kernel void search_a_fast_multi(global ulong *hits,
+                                global uint *hit_pat,
+                                global uint *hit_count,
+                                ulong start,
+                                uint pat_count,
+                                global const uint *anchors,
+                                global const uint *plens,
+                                global const ulong *masks,
+                                uint capacity) {
+    ulong counter = start + (ulong)get_global_id(0);
+    uchar trip[10];
+    compute_trip_fast(counter, trip);
+    for (uint p = 0; p < pat_count; p++) {
+        if (pattern_matches_a(trip, anchors[p], plens[p],
+                              masks + (size_t)p * 10u)) {
+            uint slot = atomic_inc(hit_count);
+            if (slot < capacity) {
+                hits[slot] = counter;
+                hit_pat[slot] = p;
+            }
+        }
+    }
+}

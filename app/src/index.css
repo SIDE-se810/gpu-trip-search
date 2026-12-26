@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+/* Theme tokens: dark by default; light follows the OS setting
+   (prefers-color-scheme). Single accent colour (cyan). */
+:root {
+  --bg: #0b101c;
+  --card: #131b2e;
+  --card2: #182238;
+  --line: #24314f;
+  --main: #e8eefc;
+  --sub: #8fa1c4;
+  --accent: #22d3ee;
+  --danger: #f87171;
+  --warn: #fbbf24;
+  --ok: #34d399;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #edf1f8;
+    --card: #ffffff;
+    --card2: #f2f5fb;
+    --line: #d3dcee;
+    --main: #16233c;
+    --sub: #5a6c8f;
+    --accent: #0284c7;
+    --danger: #dc2626;
+    --warn: #b45309;
+    --ok: #059669;
+  }
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-card: var(--card);
+  --color-card2: var(--card2);
+  --color-line: var(--line);
+  --color-main: var(--main);
+  --color-sub: var(--sub);
+  --color-accent: var(--accent);
+  --color-danger: var(--danger);
+  --color-warn: var(--warn);
+  --color-ok: var(--ok);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  background: var(--bg);
+  color: var(--main);
+  font-family:
+    "Segoe UI",
+    "Yu Gothic UI",
+    "Hiragino Kaku Gothic ProN",
+    Meiryo,
+    sans-serif;
+}
