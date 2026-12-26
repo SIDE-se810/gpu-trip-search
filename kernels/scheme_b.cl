@@ -217,3 +217,75 @@ kernel void search_b_multi(global ulong *hits,
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// SJIS multi-pattern search (Phase 13). The key space is the
+// shape decomposition of trip_core::keyspace (see src/keyspace.rs):
+// this kernel handles ONE shape per launch. Positions are given
+// by per-position parameter arrays: radix[i] (table size),
+// width[i] (1 or 2 bytes per token; 3 = a scheme A lone lead byte,
+// unused here), byte_off[i] (byte offset of the token in the key),
+// table_off[i] (offset into the concatenated byte table
+// singles_first ++ singles ++ pairs flattened ++ leads).
+// The local counter is a mixed-radix number whose least
+// significant digit is the LAST position. Hits are recorded as
+// counter_base + local counter, i.e. global counters.
+// ---------------------------------------------------------------------
+
+static void derive_key_sjis(ulong lcount, uint npos,
+                            global const uint *radix,
+                            global const uchar *width,
+                            global const uchar *byte_off,
+                            global const uint *table_off,
+                            global const uchar *tables,
+                            uchar *key) {
+    uint digits[16];
+    ulong c = lcount;
+    for (int i = (int)npos - 1; i >= 0; --i) {
+        digits[i] = (uint)(c % (ulong)radix[i]);
+        c /= (ulong)radix[i];
+    }
+    for (uint i = 0; i < npos; i++) {
+        uint off = table_off[i] + digits[i] * (uint)width[i];
+        key[byte_off[i]] = tables[off];
+        if (width[i] == 2u) {
+            key[byte_off[i] + 1] = tables[off + 1];
+        }
+    }
+}
+
+kernel void search_b_multi_sjis(global ulong *hits,
+                                global uint *hit_pat,
+                                global uint *hit_count,
+                                ulong local_start,
+                                ulong counter_base,
+                                uint key_len,
+                                uint pat_count,
+                                global const uint *anchors,
+                                global const uint *plens,
+                                global const ulong *masks,
+                                uint capacity,
+                                global const uchar *tables,
+                                global const uint *radix,
+                                global const uchar *width,
+                                global const uchar *byte_off,
+                                global const uint *table_off,
+                                uint npos) {
+    ulong lcount = local_start + (ulong)get_global_id(0);
+    uchar key[55];
+    derive_key_sjis(lcount, npos, radix, width, byte_off, table_off, tables, key);
+    uchar digest[20];
+    sha1_single_block(key, key_len, digest);
+    uchar trip[12];
+    trip12(digest, trip);
+    for (uint p = 0; p < pat_count; p++) {
+        if (pattern_matches(trip, 12u, anchors[p], plens[p],
+                            masks + (size_t)p * 12u)) {
+            uint slot = atomic_inc(hit_count);
+            if (slot < capacity) {
+                hits[slot] = counter_base + lcount;
+                hit_pat[slot] = p;
+            }
+        }
+    }
+}

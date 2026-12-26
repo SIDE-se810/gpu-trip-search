@@ -36,11 +36,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use trip_core::keymap::{counter_to_key, key_to_counter, CHARSET};
+use trip_core::keymap::{counter_to_key, CHARSET};
+use trip_core::keyspace::{KeySpace, SJIS_ORDER_NAME};
 use trip_core::pattern::{
     compile_all, parse_target_text, pattern_list_hash, CompiledPattern, SchemeKind,
     MAX_PATTERNS,
 };
+use trip_core::sjis_text::sjis_to_string_lossy;
 use trip_core::{generate, Trip};
 
 pub const SESSION_HEADER: &str = "datetime,board,scheme,pattern_hash,charset,key_length,next_counter,total_trials,elapsed_secs,instant_speed,avg_speed";
@@ -111,11 +113,16 @@ fn err<T>(msg: impl Into<String>) -> Result<T, BoxErr> {
 /// `hits.len()` — the session treats a larger total as a lost-hit
 /// hard error.
 pub trait ChunkBackend {
+    /// Search `n` counters starting at `start` in the given key
+    /// space (Phase 13: `space` replaced the old `key_len` —
+    /// `KeySpace::Alnum62` carries the key length, `KeySpace::Sjis`
+    /// carries the shape decomposition; counters are global in
+    /// both modes).
     fn search_b_multi(
         &self,
         start: u64,
         n: usize,
-        key_len: u32,
+        space: &KeySpace,
         flat: &FlatPatterns,
         compiled: &[CompiledPattern],
     ) -> Result<(Vec<(u64, u32)>, u32, Duration), BoxErr>;
@@ -123,6 +130,7 @@ pub trait ChunkBackend {
         &self,
         start: u64,
         n: usize,
+        space: &KeySpace,
         flat: &FlatPatterns,
         compiled: &[CompiledPattern],
     ) -> Result<(Vec<(u64, u32)>, u32, Duration), BoxErr>;
@@ -283,8 +291,16 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), BoxErr> {
 }
 
 fn append_line(path: &Path, line: &str) -> Result<(), BoxErr> {
+    append_bytes(path, line.as_bytes())
+}
+
+/// Append one line of raw bytes plus a newline. Hit lines are
+/// written through this (Phase 13): SJIS keys are raw Shift_JIS
+/// bytes, not necessarily valid UTF-8, so hits.csv / hits.txt
+/// are byte files.
+fn append_bytes(path: &Path, bytes: &[u8]) -> Result<(), BoxErr> {
     let mut f = OpenOptions::new().append(true).open(path)?;
-    f.write_all(line.as_bytes())?;
+    f.write_all(bytes)?;
     f.write_all(b"\n")?;
     f.flush()?;
     Ok(())
@@ -393,6 +409,13 @@ pub struct SessionInfo {
     pub engine: Option<String>,
     /// CPU thread count recorded in status.txt, when present.
     pub cpu_threads: Option<usize>,
+    /// Total key-space size as a decimal string (Phase 13; the
+    /// SJIS totals exceed u64, so this is a string, u128-based).
+    pub space_total: String,
+    /// SJIS enumeration order recorded in status.txt
+    /// (Phase 13b); `None` for alnum62 sessions and for Phase 13
+    /// SJIS sessions written before the stamp existed.
+    pub key_order: Option<String>,
 }
 
 pub struct Session {
@@ -404,6 +427,11 @@ pub struct Session {
     pattern_hash: String,
     charset_name: String,
     key_len: usize,
+    /// The key space derived from (charset, digits, key_len)
+    /// (Phase 13). For `alnum62` this is `KeySpace::Alnum62`;
+    /// for `sjis` it carries the shape decomposition, and
+    /// `key_len` equals the enumerated byte length.
+    space: KeySpace,
     start: u64,
     end: u64,
     chunk_size: u64,
@@ -432,6 +460,15 @@ impl Session {
     ) -> Result<Session, BoxErr> {
         let scheme = cfg.scheme();
         let flat = FlatPatterns::from_compiled(&compiled);
+        let space = match KeySpace::from_config(&cfg.charset_name, cfg.digits, cfg.key_len) {
+            Some(s) => s,
+            None => {
+                return err(format!(
+                    "charset '{}' is not supported (expected 'alnum62' or 'sjis')",
+                    cfg.charset_name
+                ))
+            }
+        };
         Ok(Session {
             dir: dir.to_path_buf(),
             scheme,
@@ -441,6 +478,7 @@ impl Session {
             pattern_hash: pattern_list_hash(&cfg.patterns),
             charset_name: cfg.charset_name.clone(),
             key_len: cfg.key_len,
+            space,
             start: cfg.start,
             end: cfg.end,
             chunk_size: if cfg.chunk_size == 0 {
@@ -577,6 +615,27 @@ impl Session {
         }
         // start / end come from status.txt (the full-config snapshot).
         let status = fs::read_to_string(dir.join("status.txt"))?;
+        // Keyspace order (Phase 13b): SJIS sessions record the
+        // enumeration order in status.txt. Phase 13 sessions
+        // predate the stamp — they walked the shape-major order,
+        // under which the same counter names a different key —
+        // so they are refused like any other identity mismatch
+        // instead of silently mis-resuming. (The alnum62 order
+        // never changed, so 62-mode sessions need no stamp.)
+        if cp.charset == "sjis" {
+            let recorded_order = status_str(&status, "key_order");
+            if recorded_order.as_deref() != Some(SJIS_ORDER_NAME) {
+                return err(format!(
+                    "resume mismatch: this SJIS session uses keyspace order '{}' but this \
+                     build enumerates '{}' (Phase 13b changed the SJIS enumeration order; \
+                     sessions written before the change cannot be resumed — start a new session)",
+                    recorded_order
+                        .as_deref()
+                        .unwrap_or("shape-major (Phase 13, unstamped)"),
+                    SJIS_ORDER_NAME
+                ));
+            }
+        }
         // Engine (Phase 11): recorded in status.txt by Phase 11+
         // sessions. A recorded engine is binding — resuming under
         // the other engine is refused like any other config
@@ -601,13 +660,13 @@ impl Session {
         let start = status_u64(&status, "start_counter")
             .ok_or("status.txt is missing start_counter")?;
         let end = status_u64(&status, "end_counter").unwrap_or(u64::MAX);
-        // Hits so far: hits.csv rows minus the header.
-        let hits_text = fs::read_to_string(dir.join("hits.csv")).unwrap_or_default();
-        let total_hits = hits_text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .count()
-            .saturating_sub(1) as u64;
+        // Hits so far: hits.csv rows minus the header. Counted
+        // at the byte level (Phase 13): SJIS hit keys are raw
+        // Shift_JIS bytes and may not be valid UTF-8; every
+        // appended row ends with a newline byte.
+        let hits_bytes = fs::read(dir.join("hits.csv")).unwrap_or_default();
+        let total_hits = (hits_bytes.iter().filter(|&&b| b == b'\n').count() as u64)
+            .saturating_sub(1);
 
         let cfg = SearchConfig {
             digits: if scheme == SchemeKind::A { 10 } else { 12 },
@@ -768,6 +827,20 @@ impl Session {
             (EngineKind::Cpu, Some(t)) => format!("engine: cpu\ncpu_threads: {}\n", t),
             (e, _) => format!("engine: {}\n", e.as_str()),
         };
+        // Key-space record (Phase 13): the mode is part of the
+        // session identity — session.csv's charset column already
+        // binds resume to it, and these lines make the shape
+        // space auditable from status.txt alone.
+        let space_lines = match &self.space {
+            KeySpace::Alnum62 { .. } => "key_mode: alnum62\n".to_string(),
+            KeySpace::Sjis(sp) => format!(
+                "key_mode: sjis\nkey_bytes: {}\nshapes: {}\nspace_total: {}\nkey_order: {}\n",
+                sp.byte_len,
+                sp.shapes.len(),
+                sp.total,
+                SJIS_ORDER_NAME
+            ),
+        };
         let text = format!(
             "GPU trip search session\n\
              state: {state}\n\
@@ -777,6 +850,7 @@ impl Session {
              previews: {previews}\n\
              pattern_hash: {hash}\n\
              charset: {charset}\n\
+             {space_lines}\
              {engine_lines}\
              key_length: {key_len}\n\
              start_counter: {start}\n\
@@ -830,7 +904,15 @@ impl Session {
     /// compiled CPU matcher) and append it to hits.csv / hits.txt.
     /// A verification failure is a hard error: the caller stops.
     fn record_hit(&mut self, counter: u64, pat_idx: u32) -> Result<(), BoxErr> {
-        let key = counter_to_key(counter, CHARSET, self.key_len);
+        let key = match self.space.key_at(counter) {
+            Some(k) => k,
+            None => {
+                return err(format!(
+                    "counter {} is outside the key space",
+                    counter
+                ))
+            }
+        };
         let trip = match (self.scheme, generate(&key)) {
             (SchemeKind::A, Trip::SchemeA(t)) => t,
             (SchemeKind::B, Trip::SchemeB(t)) => t,
@@ -848,24 +930,28 @@ impl Session {
                 counter, trip, pat.source
             ));
         }
-        let key_str = String::from_utf8_lossy(&key).into_owned();
+        // Display form: SJIS keys decode to Unicode for the GUI;
+        // the files below keep the raw key bytes (Phase 13).
+        let key_str = if self.space.is_sjis() {
+            sjis_to_string_lossy(&key)
+        } else {
+            String::from_utf8_lossy(&key).into_owned()
+        };
         let dt = now_iso8601();
-        append_line(
-            &self.dir.join("hits.csv"),
-            &format!(
-                "{},{},{},#{},{},{}",
-                dt,
-                BOARD_5CH,
-                self.scheme.csv_name(),
-                key_str,
-                trip,
-                pat.source
-            ),
-        )?;
-        append_line(
-            &self.dir.join("hits.txt"),
-            &format!("#{} ◆{}", key_str, trip),
-        )?;
+        let mut csv = format!(
+            "{},{},{},#",
+            dt,
+            BOARD_5CH,
+            self.scheme.csv_name()
+        )
+        .into_bytes();
+        csv.extend_from_slice(&key);
+        csv.extend_from_slice(format!(",{},{}", trip, pat.source).as_bytes());
+        append_bytes(&self.dir.join("hits.csv"), &csv)?;
+        let mut txt = b"#".to_vec();
+        txt.extend_from_slice(&key);
+        txt.extend_from_slice(format!(" ◆{}", trip).as_bytes());
+        append_bytes(&self.dir.join("hits.txt"), &txt)?;
         self.total_hits += 1;
         if let Some(cb) = self.on_hit.as_mut() {
             cb(&HitRecord {
@@ -918,13 +1004,14 @@ impl Session {
                 SchemeKind::B => backend.search_b_multi(
                     self.next_counter,
                     cur as usize,
-                    self.key_len as u32,
+                    &self.space,
                     &self.flat,
                     &self.compiled,
                 )?,
                 SchemeKind::A => backend.search_a_multi(
                     self.next_counter,
                     cur as usize,
+                    &self.space,
                     &self.flat,
                     &self.compiled,
                 )?,
@@ -992,15 +1079,17 @@ fn validate_config(cfg: &SearchConfig) -> Result<(), BoxErr> {
             MAX_PATTERNS
         ));
     }
-    if cfg.charset_name != CHARSET_NAME {
-        return err(format!(
-            "charset '{}' is not supported in Phase 4a; the kernels implement \
-             '{}' (alphanumeric 62) only",
-            cfg.charset_name, CHARSET_NAME
-        ));
-    }
-    match cfg.scheme() {
-        SchemeKind::A => {
+    let space = match KeySpace::from_config(&cfg.charset_name, cfg.digits, cfg.key_len) {
+        Some(s) => s,
+        None => {
+            return err(format!(
+                "charset '{}' is not supported (expected 'alnum62' or 'sjis')",
+                cfg.charset_name
+            ))
+        }
+    };
+    match (&space, cfg.scheme()) {
+        (KeySpace::Alnum62 { .. }, SchemeKind::A) => {
             if cfg.key_len != 8 {
                 return err(format!(
                     "scheme A key length must be 8 (longer keys are truncated by DES crypt), got {}",
@@ -1008,10 +1097,21 @@ fn validate_config(cfg: &SearchConfig) -> Result<(), BoxErr> {
                 ));
             }
         }
-        SchemeKind::B => {
+        (KeySpace::Alnum62 { .. }, SchemeKind::B) => {
             if cfg.key_len < 12 {
                 return err(format!(
                     "scheme B key length must be >= 12, got {}",
+                    cfg.key_len
+                ));
+            }
+        }
+        (KeySpace::Sjis(sp), scheme) => {
+            if cfg.key_len != sp.byte_len {
+                return err(format!(
+                    "sjis mode: key_length must be {} for scheme {} (the enumerated \
+                     byte length is fixed by the scheme), got {}",
+                    sp.byte_len,
+                    scheme.csv_name(),
                     cfg.key_len
                 ));
             }
@@ -1065,6 +1165,7 @@ pub fn session_info(dir: &Path) -> Result<SessionInfo, BoxErr> {
     };
     let compiled = compile_all(&patterns, scheme)
         .map_err(|e| format!("pattern error: {}", e))?;
+    let space = KeySpace::from_config(&cp.charset, if scheme == SchemeKind::A { 10 } else { 12 }, cp.key_length);
     let state = status_str(&status, "state").unwrap_or_else(|| "unknown".to_string());
     let end_counter = status_u64(&status, "end_counter");
     let resumable = state != "completed"
@@ -1085,46 +1186,64 @@ pub fn session_info(dir: &Path) -> Result<SessionInfo, BoxErr> {
         end_counter,
         next_counter: cp.next_counter,
         total_trials: cp.total_trials,
-        total_hits: read_hits(dir, cp.key_length).map(|h| h.len() as u64).unwrap_or(0),
+        total_hits: match &space {
+            Some(sp) => read_hits(dir, sp).map(|h| h.len() as u64).unwrap_or(0),
+            None => 0,
+        },
         elapsed_secs: cp.elapsed_secs,
         state,
         resumable,
         engine: status_str(&status, "engine"),
         cpu_threads: status_u64(&status, "cpu_threads").map(|v| v as usize),
+        space_total: space.map(|s| s.total().to_string()).unwrap_or_default(),
+        key_order: status_str(&status, "key_order"),
     })
 }
 
 /// Read the recorded hits of a session (hits.csv order =
 /// chronological). hits.csv does not store the counter, but the
-/// counter->key mapping is a plain base-62 number, so the counter
-/// is recovered exactly with `keymap::key_to_counter` (0 only if a
-/// stored key is somehow outside the charset).
-pub fn read_hits(dir: &Path, key_length: usize) -> Result<Vec<HitRecord>, BoxErr> {
+/// counter is recovered exactly from the stored key bytes via
+/// the session's key space (`KeySpace::key_to_counter`; 0 only
+/// if a stored key is somehow outside the space).
+///
+/// Parsing is byte-level (Phase 13): SJIS keys are raw
+/// Shift_JIS bytes, not necessarily valid UTF-8. The split is
+/// still safe: no key byte in either mode can be ',' (the SJIS
+/// singles exclude 0x2C, pair trails start at 0x40) or a newline.
+/// The pattern is the last field; a pattern cannot contain ','
+/// either, but trailing fields are re-joined defensively.
+pub fn read_hits(dir: &Path, space: &KeySpace) -> Result<Vec<HitRecord>, BoxErr> {
     let path = dir.join("hits.csv");
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let text = fs::read_to_string(&path)?;
+    let bytes = fs::read(&path)?;
     let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        if i == 0 || line.trim().is_empty() {
+    for (i, line) in bytes.split(|&b| b == b'\n').enumerate() {
+        if i == 0 || line.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
-        let f: Vec<&str> = line.split(',').collect();
-        if f.len() != 6 {
+        let f: Vec<&[u8]> = line.split(|&b| b == b',').collect();
+        if f.len() < 6 {
             continue;
         }
-        let key = f[3].trim_start_matches('#');
-        let counter = if key.len() == key_length {
-            key_to_counter(key.as_bytes(), CHARSET).unwrap_or(0)
+        let key_field = f[3];
+        let key_bytes = key_field.strip_prefix(b"#").unwrap_or(key_field);
+        let counter = space.key_to_counter(key_bytes).unwrap_or(0);
+        let key = if space.is_sjis() {
+            sjis_to_string_lossy(key_bytes)
         } else {
-            0
+            String::from_utf8_lossy(key_bytes).into_owned()
         };
         out.push(HitRecord {
             counter,
-            key: key.to_string(),
-            trip: f[4].to_string(),
-            pattern: f[5].to_string(),
+            key,
+            trip: String::from_utf8_lossy(f[4]).into_owned(),
+            pattern: f[5..]
+                .iter()
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect::<Vec<_>>()
+                .join(","),
         });
     }
     Ok(out)
@@ -1490,15 +1609,16 @@ pub fn test_multi(gpu: &crate::Gpu) -> GpuResult<()> {
     Ok(())
 }
 
-fn read_hit_rows(dir: &Path) -> Vec<String> {
-    let text = fs::read_to_string(dir.join("hits.csv")).unwrap_or_default();
-    let mut rows: Vec<String> = text
-        .lines()
+/// Hit rows of a session as raw bytes (Phase 13: SJIS keys are
+/// not UTF-8), minus the datetime column (two runs of the same
+/// search differ only there), sorted for set comparison.
+fn read_hit_rows(dir: &Path) -> Vec<Vec<u8>> {
+    let bytes = fs::read(dir.join("hits.csv")).unwrap_or_default();
+    let mut rows: Vec<Vec<u8>> = bytes
+        .split(|&b| b == b'\n')
         .skip(1)
-        .filter(|l| !l.trim().is_empty())
-        // Drop the datetime column: two runs of the same search
-        // differ only there.
-        .map(|l| l.splitn(2, ',').nth(1).unwrap_or("").to_string())
+        .filter(|l| !l.is_empty())
+        .map(|l| l.splitn(2, |&b| b == b',').nth(1).unwrap_or(b"").to_vec())
         .collect();
     rows.sort();
     rows
@@ -1689,7 +1809,7 @@ fn test_session_impl(
     assert_eq!(endo, RunEnd::Completed);
     let rows = read_hit_rows(&dob);
     let oracle_row = "5ch,B,#00000001zNaM,SHUNbIPDjvYW,^SHUN";
-    if !rows.iter().any(|r| r == oracle_row) {
+    if !rows.iter().any(|r| r == oracle_row.as_bytes()) {
         return err(format!(
             "oracle B failed: hits.csv does not contain '{}' (rows: {:?})",
             oracle_row, rows
@@ -1719,7 +1839,7 @@ fn test_session_impl(
     assert_eq!(endoa, RunEnd::Completed);
     let rows_a = read_hit_rows(&doa);
     let oracle_row_a = "5ch,A,#0000U4Ot,SHUNTRrymI,^SHUN";
-    if !rows_a.iter().any(|r| r == oracle_row_a) {
+    if !rows_a.iter().any(|r| r == oracle_row_a.as_bytes()) {
         return err(format!(
             "oracle A failed: hits.csv does not contain '{}' (rows: {:?})",
             oracle_row_a, rows_a
@@ -1883,4 +2003,373 @@ mod tests {
         assert_eq!(loaded2, loaded);
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+// ---------------------------------------------------------------------
+// Phase 13: SJIS-mode session suite + tiny-space brute force.
+// Mirrors test_session_impl's structure: resume equivalence in
+// both schemes, the independently computed SJIS oracles
+// (phase13-vector-gen.py; see files/test-vectors.md), and a
+// charset-mismatch resume refusal. The brute-force check walks a
+// small custom-table space with trip_core::generate and compares
+// the backend's hit set exactly — it validates the mixed-radix
+// counter mapping end to end on whichever backend runs it.
+// ---------------------------------------------------------------------
+
+pub fn test_session_sjis(gpu: &crate::Gpu) -> GpuResult<()> {
+    test_session_sjis_impl(gpu, EngineKind::Gpu)
+}
+
+pub fn test_session_sjis_cpu(threads: usize) -> GpuResult<()> {
+    let engine = crate::cpu_engine::CpuEngine::new(threads);
+    test_session_sjis_impl(&engine, EngineKind::Cpu)
+}
+
+fn sjis_cfg(digits: u32, patterns: Vec<String>, start: u64, end: u64, chunk: u64, kind: EngineKind) -> SearchConfig {
+    SearchConfig {
+        digits,
+        patterns,
+        charset_name: "sjis".to_string(),
+        key_len: if digits == 10 { 8 } else { 12 },
+        start,
+        end,
+        chunk_size: chunk,
+        stop_after_chunks: None,
+        engine: kind,
+        cpu_threads: None,
+    }
+}
+
+fn test_session_sjis_impl(backend: &dyn ChunkBackend, kind: EngineKind) -> GpuResult<()> {
+    let chunk = 262_144u64;
+    // --- Scheme B resume equivalence: ^SHU over 0..2,000,000 ---
+    let cfg_b = sjis_cfg(12, vec!["^SHU".to_string()], 0, 2_000_000, chunk, kind);
+    let d1 = fresh_dir("sjis-b-full");
+    let (end1, next1, _) = run_session(backend, &d1, &cfg_b)?;
+    assert_eq!(end1, RunEnd::Completed);
+    assert_eq!(next1, 2_000_000);
+    let h1 = read_hit_rows(&d1);
+    let d2 = fresh_dir("sjis-b-split");
+    let mut cfg_b2 = cfg_b.clone();
+    cfg_b2.stop_after_chunks = Some(3);
+    let (end2, next2, _) = run_session(backend, &d2, &cfg_b2)?;
+    assert_eq!(end2, RunEnd::Interrupted);
+    assert_eq!(next2, 3 * chunk);
+    let (end3, next3) = resume_session(backend, kind, &d2, chunk)?;
+    assert_eq!(end3, RunEnd::Completed);
+    assert_eq!(next3, 2_000_000);
+    let h2 = read_hit_rows(&d2);
+    println!(
+        "SJIS_SESSION_B_RESUME_EQ hits_full={} hits_split={} equal={}",
+        h1.len(),
+        h2.len(),
+        h1 == h2
+    );
+    if h1 != h2 {
+        return err("SJIS scheme B resume equivalence failed: hit sets differ");
+    }
+    println!("SJIS_SESSION_B_RESUME_OK");
+
+    // --- Scheme A resume equivalence: ^SHU over 0..1,000,000 ---
+    let cfg_a = sjis_cfg(10, vec!["^SHU".to_string()], 0, 1_000_000, chunk, kind);
+    let da1 = fresh_dir("sjis-a-full");
+    let (enda1, nexta1, _) = run_session(backend, &da1, &cfg_a)?;
+    assert_eq!(enda1, RunEnd::Completed);
+    assert_eq!(nexta1, 1_000_000);
+    let ha1 = read_hit_rows(&da1);
+    let da2 = fresh_dir("sjis-a-split");
+    let mut cfg_a2 = cfg_a.clone();
+    cfg_a2.stop_after_chunks = Some(2);
+    let (enda2, nexta2, _) = run_session(backend, &da2, &cfg_a2)?;
+    assert_eq!(enda2, RunEnd::Interrupted);
+    assert_eq!(nexta2, 2 * chunk);
+    let (enda3, nexta3) = resume_session(backend, kind, &da2, chunk)?;
+    assert_eq!(enda3, RunEnd::Completed);
+    assert_eq!(nexta3, 1_000_000);
+    let ha2 = read_hit_rows(&da2);
+    println!(
+        "SJIS_SESSION_A_RESUME_EQ hits_full={} hits_split={} equal={}",
+        ha1.len(),
+        ha2.len(),
+        ha1 == ha2
+    );
+    if ha1 != ha2 {
+        return err("SJIS scheme A resume equivalence failed: hit sets differ");
+    }
+    println!("SJIS_SESSION_A_RESUME_OK");
+
+    // --- SJIS oracle B: key "!!!!!" + halfwidth ｱｲｳｴｵｶｷ ---
+    // (bytes 21 21 21 21 21 B1 B2 B3 B4 B5 B6 B7) -> trip
+    // DDzBeZCwLlOq, computed independently with Python
+    // hashlib/base64 over the raw SJIS bytes. The key sits in
+    // the all-singles shape at local counter 1581221434992379.
+    // Its Phase 13 (shape-major) global counter was the local
+    // one; under the Phase 13b interleave the global counter is
+    // whatever key_to_counter reports — the point search below
+    // at [c_b, c_b+1) is the actual verification.
+    let space_b = KeySpace::from_config("sjis", 12, 12).expect("sjis B space");
+    let oracle_key_b: Vec<u8> = vec![
+        0x21, 0x21, 0x21, 0x21, 0x21, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7,
+    ];
+    assert_eq!(oracle_key_b.len(), 12);
+    let c_b = space_b
+        .key_to_counter(&oracle_key_b)
+        .expect("oracle B key must be in the space");
+    let dob = fresh_dir("sjis-b-oracle");
+    let cfg_ob = sjis_cfg(
+        12,
+        vec!["^DDzBeZCwLlOq".to_string()],
+        c_b,
+        c_b + 1,
+        0,
+        kind,
+    );
+    let (endo, _, _) = run_session(backend, &dob, &cfg_ob)?;
+    assert_eq!(endo, RunEnd::Completed);
+    let rows = read_hit_rows(&dob);
+    let mut want_row: Vec<u8> = b"5ch,B,#".to_vec();
+    want_row.extend_from_slice(&oracle_key_b);
+    want_row.extend_from_slice(b",DDzBeZCwLlOq,^DDzBeZCwLlOq");
+    if !rows.iter().any(|r| r == &want_row) {
+        return err(format!(
+            "SJIS oracle B failed at counter {}: hits.csv rows {:?} do not contain the oracle row",
+            c_b, rows
+        ));
+    }
+    let hits_txt = fs::read(&dob.join("hits.txt"))?;
+    let mut want_txt: Vec<u8> = b"#".to_vec();
+    want_txt.extend_from_slice(&oracle_key_b);
+    want_txt.extend_from_slice(" ◆DDzBeZCwLlOq".as_bytes());
+    if !hits_txt.windows(want_txt.len()).any(|w| w == want_txt.as_slice()) {
+        return err("SJIS oracle B failed: hits.txt is missing the oracle line");
+    }
+    println!("SJIS_ORACLE_B_OK counter={}", c_b);
+
+    // --- SJIS oracle A: key (0x82,0xA0)x4 -> trip PZGoP0V9Oo ---
+    let space_a = KeySpace::from_config("sjis", 10, 8).expect("sjis A space");
+    let oracle_key_a: Vec<u8> = [0x82u8, 0xA0].repeat(4);
+    let c_a = space_a
+        .key_to_counter(&oracle_key_a)
+        .expect("oracle A key must be in the space");
+    let doa = fresh_dir("sjis-a-oracle");
+    let cfg_oa = sjis_cfg(10, vec!["^PZGoP0V9Oo".to_string()], c_a, c_a + 1, 0, kind);
+    let (endoa, _, _) = run_session(backend, &doa, &cfg_oa)?;
+    assert_eq!(endoa, RunEnd::Completed);
+    let rows_a = read_hit_rows(&doa);
+    let mut want_row_a: Vec<u8> = b"5ch,A,#".to_vec();
+    want_row_a.extend_from_slice(&oracle_key_a);
+    want_row_a.extend_from_slice(b",PZGoP0V9Oo,^PZGoP0V9Oo");
+    if !rows_a.iter().any(|r| r == &want_row_a) {
+        return err(format!(
+            "SJIS oracle A failed at counter {}: hits.csv rows {:?} do not contain the oracle row",
+            c_a, rows_a
+        ));
+    }
+    println!("SJIS_ORACLE_A_OK counter={}", c_a);
+
+    // --- Interleave reachability proof (Phase 13b) ---
+    // Key (0x81,0x40) x6 — the all-pairs shape (index 232, the
+    // last shape), local counter 0 -> trip FClUYTZfUuom,
+    // computed independently with Python hashlib/base64 over
+    // the raw bytes (2026-12-26). Under the Phase 13
+    // shape-major order its global counter was ~1.03e23,
+    // outside the u64-reachable prefix; under the interleave
+    // it is the last counter of round 0: every earlier shape
+    // contributes min(quantum, space) = 2^20, so the expected
+    // position is 232 * 2^20 = 243,269,632. The search over
+    // [0, expected+1) must find exactly this one hit, there.
+    {
+        use trip_core::keyspace::SjisSpace;
+        let sp_b = SjisSpace::for_scheme(SchemeKind::B);
+        let key_2byte: Vec<u8> = [0x81u8, 0x40].repeat(6);
+        let last_shape = sp_b.shapes.len() - 1;
+        assert_eq!(sp_b.shapes[last_shape].widths, vec![2u8; 6]);
+        let expected: u128 = (0..last_shape)
+            .map(|i| (sp_b.quantum as u128).min(sp_b.shapes[i].space))
+            .sum();
+        assert_eq!(expected, 232 * (1u128 << 20));
+        assert_eq!(sp_b.key_at(expected as u64).as_deref(), Some(key_2byte.as_slice()));
+        assert_eq!(sp_b.key_to_counter(&key_2byte), Some(expected as u64));
+        let compiled_i = compile_all(&["^FClUYTZfUuom".to_string()], SchemeKind::B)
+            .map_err(|e| format!("pattern error: {}", e))?;
+        let flat_i = FlatPatterns::from_compiled(&compiled_i);
+        let ks_b = KeySpace::Sjis(sp_b);
+        let mut found: Vec<(u64, u32)> = Vec::new();
+        let mut s = 0u64;
+        let stop = expected as u64 + 1;
+        while s < stop {
+            let n = (1u64 << 24).min(stop - s);
+            let (h, _rep, _dur) =
+                backend.search_b_multi(s, n as usize, &ks_b, &flat_i, &compiled_i)?;
+            found.extend(h);
+            s += n;
+        }
+        if found != vec![(expected as u64, 0u32)] {
+            return err(format!(
+                "SJIS interleave proof failed: hits {:?}, expected exactly [({}, 0)]",
+                found, expected
+            ));
+        }
+        println!("SJIS_INTERLEAVE_B_OK counter={}", expected);
+    }
+
+    // --- Old-order (Phase 13) SJIS sessions are refused ---
+    // Copy the completed B session, then (a) strip the
+    // key_order stamp (exactly what a Phase 13 status.txt
+    // looks like) and (b) stamp a foreign order value; both
+    // must be refused with the order named in the message.
+    fn copy_session_dir(src: &Path, dst: &Path) -> GpuResult<()> {
+        fs::create_dir_all(dst)?;
+        for f in ["target.txt", "session.csv", "status.txt", "hits.csv", "hits.txt"] {
+            fs::copy(src.join(f), dst.join(f))?;
+        }
+        Ok(())
+    }
+    for (tag, strip) in [("nostamp", true), ("foreign", false)] {
+        let dcopy = fresh_dir(&format!("sjis-b-{}", tag));
+        copy_session_dir(&d1, &dcopy)?;
+        let status_path = dcopy.join("status.txt");
+        let status = fs::read_to_string(&status_path)?;
+        let edited: String = if strip {
+            status
+                .lines()
+                .filter(|l| !l.starts_with("key_order:"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            status.replace(
+                &format!("key_order: {}", SJIS_ORDER_NAME),
+                "key_order: shape-major-v0",
+            )
+        };
+        assert_ne!(edited, status, "test setup: status.txt must change");
+        fs::write(&status_path, edited)?;
+        let refused = Session::resume(&dcopy, None, None, None, None, 0, None, None, None);
+        match refused {
+            Ok(_) => {
+                return err(format!(
+                    "resume of a {} SJIS session was NOT refused",
+                    if strip { "stamp-less (Phase 13)" } else { "foreign-order" }
+                ))
+            }
+            Err(e) => {
+                let msg = format!("{}", e);
+                if !msg.contains("keyspace order") {
+                    return err(format!("old-order refusal message does not name the order: {}", msg));
+                }
+                println!("SJIS_OLD_ORDER_REJECTED_{} ({})", tag.to_uppercase(), msg);
+            }
+        }
+    }
+
+    // --- Charset mismatch on resume must be refused ---
+    let mismatch = Session::resume(
+        &d1,
+        None,
+        None,
+        None,
+        Some("alnum62".to_string()),
+        0,
+        None,
+        None,
+        None,
+    );
+    match mismatch {
+        Ok(_) => return err("resume of an SJIS session with charset alnum62 was NOT refused"),
+        Err(e) => println!("SJIS_CHARSET_MISMATCH_OK ({})", e),
+    }
+    Ok(())
+}
+
+/// Brute-force equivalence over small custom-table SJIS spaces:
+/// the expected hit set is computed by walking every counter
+/// with `trip_core::generate` and the compiled CPU matcher; the
+/// backend must return exactly that set. Runs on whichever
+/// backend the caller passes (CPU or GPU).
+pub fn test_sjis_bruteforce(backend: &dyn ChunkBackend) -> GpuResult<()> {
+    use trip_core::keyspace::{SjisSpace, SjisTables};
+    use trip_core::pattern::Pattern;
+
+    let tables = SjisTables {
+        singles_first: vec![b'a', b'b'],
+        singles: vec![b'a', b'b'],
+        pairs: vec![[b'A', b'B'], [b'C', b'D']],
+        leads: vec![b'A', b'C'],
+    };
+    for (digits, byte_len, lone) in [(12u32, 12usize, false), (10, 8, true)] {
+        // Small interleave quantum (Phase 13b): the walk below
+        // covers the whole space, so the backend must reproduce
+        // the same hit SET through the interleaved segment
+        // decomposition — this doubles as the gate-2 equality
+        // check against the direct per-counter walk.
+        let space = SjisSpace::with_tables_q(tables.clone(), byte_len, lone, 64);
+        let ks = KeySpace::Sjis(space.clone());
+        let scheme = if digits == 10 {
+            SchemeKind::A
+        } else {
+            SchemeKind::B
+        };
+        // Scheme A's last trip position admits only 16
+        // characters (.26AEIMQUYcgkosw), so the suffix pattern
+        // differs per scheme.
+        let srcs: [&str; 2] = if digits == 10 { ["^A", "w$"] } else { ["^A", "9$"] };
+        let compiled: Vec<CompiledPattern> = srcs
+            .iter()
+            .map(|s| {
+                Pattern::parse(s)
+                    .and_then(|p| p.compile(scheme))
+                    .map_err(|e| format!("pattern {}: {}", s, e))
+            })
+            .collect::<Result<_, _>>()?;
+        let flat = FlatPatterns::from_compiled(&compiled);
+        let total = space.total as u64;
+        let mut expected: Vec<(u64, u32)> = Vec::new();
+        for c in 0..total {
+            let key = space.key_at(c).expect("counter in tiny space");
+            let trip = match (scheme, generate(&key)) {
+                (SchemeKind::A, Trip::SchemeA(t)) => t,
+                (SchemeKind::B, Trip::SchemeB(t)) => t,
+                (_, other) => {
+                    return err(format!(
+                        "tiny-space key {:?} classified as {:?}, expected scheme {:?}",
+                        key, other, scheme
+                    ))
+                }
+            };
+            for (pi, pat) in compiled.iter().enumerate() {
+                if pat.matches(trip.as_bytes()) {
+                    expected.push((c, pi as u32));
+                }
+            }
+        }
+        let (mut got, reported, _dur) = match scheme {
+            SchemeKind::B => backend.search_b_multi(0, total as usize, &ks, &flat, &compiled)?,
+            SchemeKind::A => backend.search_a_multi(0, total as usize, &ks, &flat, &compiled)?,
+        };
+        if reported as usize != got.len() {
+            return err(format!(
+                "SJIS brute force (digits {}): backend reported {} hits, returned {}",
+                digits,
+                reported,
+                got.len()
+            ));
+        }
+        got.sort_unstable();
+        expected.sort_unstable();
+        if got != expected {
+            return err(format!(
+                "SJIS brute force (digits {}) mismatch: backend {} hits, brute force {} hits",
+                digits,
+                got.len(),
+                expected.len()
+            ));
+        }
+        println!(
+            "SJIS_BRUTEFORCE_OK digits={} total={} hits={}",
+            digits,
+            total,
+            expected.len()
+        );
+    }
+    Ok(())
 }

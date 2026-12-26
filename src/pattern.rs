@@ -74,7 +74,20 @@ impl SchemeKind {
 /// Index of `c` in [`TRIP_ALPHABET`], or `None` if `c` is not a trip
 /// character.
 pub fn alphabet_index(c: u8) -> Option<u32> {
-    TRIP_ALPHABET.iter().position(|&x| x == c).map(|p| p as u32)
+    // Constant-time form of the linear scan over TRIP_ALPHABET
+    // ("./0-9A-Za-z" in that order). This sits in the CPU
+    // engines' per-candidate match loop; the scan cost up to
+    // 64 comparisons per checked character. The ranges below
+    // are exactly the table's runs — the pattern tests pin
+    // them against the table.
+    match c {
+        b'.' => Some(0),
+        b'/' => Some(1),
+        b'0'..=b'9' => Some(2 + (c - b'0') as u32),
+        b'A'..=b'Z' => Some(12 + (c - b'A') as u32),
+        b'a'..=b'z' => Some(38 + (c - b'a') as u32),
+        _ => None,
+    }
 }
 
 fn char_bit(c: u8) -> Option<u64> {
@@ -390,9 +403,20 @@ impl CompiledPattern {
         if trip.len() != self.trip_len {
             return false;
         }
-        self.offsets(self.trip_len)
-            .iter()
-            .any(|&off| self.matches_at(trip, off))
+        // Allocation-free offset walk (this is the CPU engines'
+        // per-candidate hot loop; `offsets()` builds a Vec, and
+        // a heap allocation per candidate per pattern measurably
+        // capped the scheme B engine — Phase 14). The cases
+        // mirror `offsets()` exactly.
+        let len = self.len();
+        if len > self.trip_len {
+            return false;
+        }
+        match self.anchor {
+            Anchor::Prefix | Anchor::Both => self.matches_at(trip, 0),
+            Anchor::Suffix => self.matches_at(trip, self.trip_len - len),
+            Anchor::Substring => (0..=(self.trip_len - len)).any(|off| self.matches_at(trip, off)),
+        }
     }
 
     /// Scheme A reachability of the last trip position (index 9).
@@ -464,6 +488,18 @@ impl CompiledPattern {
     /// a documented approximation, good to a few percent for the
     /// short patterns this tool targets.
     pub fn expected_trials(&self) -> f64 {
+        // Phase 13: the engine walks every key space with a u64
+        // counter, so at most 2^64 candidates are ever reachable
+        // (the SJIS spaces hold ~2^70 / ~2^91 keys; 62^12 ~ 2^71).
+        // A pattern whose raw expectation exceeds 2^64 is
+        // therefore *effectively* unreachable inside the
+        // enumerable space; cap the estimate at 2^64 so the GUI
+        // reachability warning reflects the real space instead of
+        // the raw pattern probability.
+        self.expected_trials_raw().min(1.8446744073709552e19)
+    }
+
+    fn expected_trials_raw(&self) -> f64 {
         let alpha = |pos: usize| -> f64 {
             if self.scheme == SchemeKind::A && pos == self.trip_len - 1 {
                 16.0

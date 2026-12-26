@@ -32,3 +32,21 @@ special,#0123456789abcdefAb,wvbRpNedRY,computed: perl crypt + passlib pure-Pytho
 special,#deadbeefcafebabez,VSxHRmraZQ,computed: perl crypt + passlib pure-Python DES; algorithm: Wikipedia + labelog,yes
 rejected,#0123456789abcdeg,???,"classification only: Wikipedia + labelog + monooki (# start, >=12 bytes, not the hex form)",no
 rejected,$abcdefghijkl,???,"classification only: Wikipedia + labelog + monooki ($ start, >=12 bytes)",no
+A,あ,3zNBOPkseQ,computed: perl crypt + passlib pure-Python DES (Phase 13 SJIS; key bytes are Shift_JIS),yes
+A,あい,8udsPUAZG2,computed: perl crypt + passlib pure-Python DES (Phase 13 SJIS; key bytes are Shift_JIS),yes
+A,aあ,8wsfNIv5b.,computed: perl crypt + passlib pure-Python DES (Phase 13 SJIS; key bytes are Shift_JIS),yes
+A,あa,yvR81uRgNk,computed: perl crypt + passlib pure-Python DES (Phase 13 SJIS; key bytes are Shift_JIS),yes
+A,パスワー,2sjUZhK5lw,computed: perl crypt + passlib pure-Python DES (Phase 13 SJIS; key bytes are Shift_JIS),yes
+A,日本語ab,obypI27n9M,computed: perl crypt + passlib pure-Python DES (Phase 13 SJIS; key bytes are Shift_JIS),yes
+A,あいうえお,AU/OjWxByc,computed: perl crypt + passlib pure-Python DES (Phase 13 SJIS; key bytes are Shift_JIS),yes
+A,abあい,c/FF0v1Cl.,computed: perl crypt + passlib pure-Python DES (Phase 13 SJIS; key bytes are Shift_JIS),yes
+A,あいうえおa,AU/OjWxByc,computed: perl crypt + passlib pure-Python DES (Phase 13 SJIS; key bytes are Shift_JIS),yes
+A,ｱｲｳ,zkIhcSWiPo,computed: perl crypt + passlib pure-Python DES (Phase 13 SJIS; key bytes are Shift_JIS),yes
+A,ああああ,PZGoP0V9Oo,computed: perl crypt + passlib pure-Python DES (Phase 13 SJIS; key bytes are Shift_JIS),yes
+B,あいうえおab,mm5DWfu7T45g,computed on Shift_JIS bytes: python hashlib + perl Digest::SHA (Phase 13 SJIS),yes
+B,日本語テストです,j3Quc23x8KuL,computed on Shift_JIS bytes: python hashlib + perl Digest::SHA (Phase 13 SJIS),yes
+B,abcあいうえお,iJqrm40NT746,computed on Shift_JIS bytes: python hashlib + perl Digest::SHA (Phase 13 SJIS),yes
+B,パスワード1234,a//92Bu.6tFF,computed on Shift_JIS bytes: python hashlib + perl Digest::SHA (Phase 13 SJIS),yes
+B,ｱｲｳｴｵｶｷｸｹｺｻｼ,f18D0u1elk8x,computed on Shift_JIS bytes: python hashlib + perl Digest::SHA (Phase 13 SJIS),yes
+B,あいうえおかきくけこさしすせそ,ykDfASl5tNEr,computed on Shift_JIS bytes: python hashlib + perl Digest::SHA (Phase 13 SJIS),yes
+B,、、、、、、,xPxYR6kec0KT,computed on Shift_JIS bytes: python hashlib + perl Digest::SHA (Phase 13 SJIS),yes

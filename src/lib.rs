@@ -15,8 +15,13 @@ pub mod des_crypt;
 pub mod des_bitslice;
 pub mod des_bitslice_simd;
 pub mod des_search;
+pub mod des_search_sjis;
 pub mod keymap;
+pub mod keyspace;
 pub mod pattern;
+pub mod sjis_decode_table;
+pub mod sjis_text;
+pub mod sha1_simd;
 #[path = "sha1.rs"]
 pub mod trip_sha1;
 

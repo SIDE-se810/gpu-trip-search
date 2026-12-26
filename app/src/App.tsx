@@ -63,7 +63,16 @@ type SessionInfo = {
   resumable: boolean;
   engine: string | null;
   cpuThreads: number | null;
+  spaceTotal: string;
   hits: Hit[];
+};
+
+type SpaceInfo = {
+  byteLength: number;
+  charMin: number;
+  charMax: number;
+  shapes: number;
+  total: string;
 };
 
 type BenchProgress = {
@@ -116,6 +125,26 @@ function fmtCount(v: number): string {
   return v.toLocaleString("en-US");
 }
 
+const SUPERSCRIPTS: Record<string, string> = {
+  "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+  "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹", "-": "⁻",
+};
+
+/// Format a decimal-string space total (may exceed u64) as
+/// 約2.05×10²⁷ style text.
+function fmtSpaceTotal(total: string): string {
+  const v = Number(total);
+  if (!isFinite(v) || v <= 0) return total;
+  if (v < 1e15) return `約${Math.round(v).toLocaleString("en-US")}`;
+  const [mant, exp] = v.toExponential(2).split("e");
+  const sup = exp
+    .replace("+", "")
+    .split("")
+    .map((c) => SUPERSCRIPTS[c] ?? c)
+    .join("");
+  return `約${mant}×10${sup}`;
+}
+
 function fmtTrials(v: number | null): string {
   if (v == null || !isFinite(v)) return "—";
   if (v >= 1e12) return `約${(v / 1e12).toFixed(1)}兆回`;
@@ -146,6 +175,8 @@ const BOARDS = [
 
 export default function App() {
   const [digits, setDigits] = useState<10 | 12>(12);
+  const [charset, setCharset] = useState<"alnum62" | "sjis">("alnum62");
+  const [spaceInfo, setSpaceInfo] = useState<SpaceInfo | null>(null);
   const [engine, setEngine] = useState<"gpu" | "cpu">("gpu");
   const [threads, setThreads] = useState(8);
   const [rows, setRows] = useState<string[]>(["^SHUN"]);
@@ -189,6 +220,13 @@ export default function App() {
   const allValidated =
     activePatterns.length > 0 &&
     activeRowIdx.every((_, k) => reports.get(k)?.ok === true);
+
+  // ---- key-space info for the selected mode ----
+  useEffect(() => {
+    invoke<SpaceInfo>("get_space_info", { charset, digits })
+      .then(setSpaceInfo)
+      .catch(() => setSpaceInfo(null));
+  }, [charset, digits]);
 
   // ---- live validation (debounced) ----
   useEffect(() => {
@@ -307,6 +345,7 @@ export default function App() {
           endCounter: null,
           engine,
           threads,
+          charset,
         },
       });
       setRunning(true);
@@ -315,7 +354,7 @@ export default function App() {
       setStatus("error");
       setErrorMsg(String(e));
     }
-  }, [digits, activePatterns, sessionDir, maxTrials, engine, threads]);
+  }, [digits, activePatterns, sessionDir, maxTrials, engine, threads, charset]);
 
   const stop = useCallback(async () => {
     setStopping(true);
@@ -525,24 +564,88 @@ export default function App() {
 
         <div className="rounded-2xl bg-card p-4 shadow">
           <h2 className="mb-2 text-sm font-semibold text-sub">キー設定</h2>
-          <dl className="space-y-1 text-sm">
-            <div className="flex justify-between">
-              <dt className="text-sub">文字種</dt>
-              <dd>英数字 62文字</dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-sub">キー長</dt>
-              <dd>{digits === 12 ? "12文字" : "8文字"}</dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-sub">変換順序</dt>
-              <dd className="font-mono text-xs leading-5">0-9 → A-Z → a-z</dd>
-            </div>
-          </dl>
+          <div className="flex overflow-hidden rounded-xl border border-line">
+            {(
+              [
+                ["alnum62", "英数字62"],
+                ["sjis", "SJIS 全文"],
+              ] as const
+            ).map(([c, label]) => (
+              <button
+                key={c}
+                disabled={running}
+                onClick={() => setCharset(c)}
+                className={`flex-1 px-3 py-2 text-sm font-semibold transition ${
+                  charset === c
+                    ? "bg-accent text-[#06222b]"
+                    : "bg-card2 text-sub hover:text-main"
+                } disabled:opacity-50`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {charset === "alnum62" ? (
+            <dl className="mt-3 space-y-1 text-sm">
+              <div className="flex justify-between">
+                <dt className="text-sub">キー長</dt>
+                <dd>{digits === 12 ? "12文字" : "8文字"}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-sub">変換順序</dt>
+                <dd className="font-mono text-xs leading-5">0-9 → A-Z → a-z</dd>
+              </div>
+              {spaceInfo && (
+                <div className="flex justify-between">
+                  <dt className="text-sub">総空間</dt>
+                  <dd>{fmtSpaceTotal(spaceInfo.total)}</dd>
+                </div>
+              )}
+            </dl>
+          ) : (
+            <dl className="mt-3 space-y-1 text-sm">
+              <div className="flex justify-between">
+                <dt className="text-sub">キー長</dt>
+                <dd>
+                  {spaceInfo
+                    ? `${spaceInfo.byteLength}バイト固定`
+                    : digits === 12
+                      ? "12バイト固定"
+                      : "8バイト固定"}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-sub">文字数</dt>
+                <dd>
+                  {spaceInfo
+                    ? `${spaceInfo.charMin}〜${spaceInfo.charMax}文字`
+                    : "—"}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-sub">形状数</dt>
+                <dd>{spaceInfo ? `${spaceInfo.shapes}通り` : "—"}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-sub">総空間</dt>
+                <dd>{spaceInfo ? fmtSpaceTotal(spaceInfo.total) : "—"}</dd>
+              </div>
+            </dl>
+          )}
+          {charset === "sjis" && digits === 12 && (
+            <p className="mt-2 text-xs leading-relaxed text-sub">
+              方式Bの総空間は約2.05×10²⁷です。列挙は全形状をインターリーブして進むため、到達可能な先頭2⁶⁴件の中でも2バイト文字を含むキーが現れます（各形状の先頭付近のみ。方式Aは全空間に到達可能）。
+            </p>
+          )}
+          {charset === "sjis" && digits === 10 && (
+            <p className="mt-2 text-xs leading-relaxed text-sub">
+              方式AはDESが使う先頭8バイトのみを列挙します（残り2バイトはトリップに影響しません）。ヒットしたキーは8バイトの前置部分として記録されます。
+            </p>
+          )}
           <label className="mt-2 flex items-center gap-2 text-sm text-sub">
             <input type="checkbox" disabled className="accent-cyan-500" />
             記号を追加
-            <span className="text-xs">（カーネル未対応）</span>
+            <span className="text-xs">（未対応）</span>
           </label>
         </div>
 
@@ -608,6 +711,12 @@ export default function App() {
                 <dt className="text-sub">保存済み設定</dt>
                 <dd>
                   {info.digits}桁 / {info.scheme}方式
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-sub">文字種</dt>
+                <dd>
+                  {info.charset === "sjis" ? "SJIS 全文" : "英数字 62文字"}
                 </dd>
               </div>
               <div className="flex justify-between">

@@ -43,6 +43,7 @@ use trip_gpu::bench::{
     cpu_bench_chunk, gpu_bench_chunk, run_benchmark, BenchResult, BENCH_CAP, BENCH_TARGET,
 };
 use trip_gpu::cpu_engine::CpuEngine;
+use trip_core::keyspace::KeySpace;
 use trip_gpu::session::{
     cpu_default_chunk, session_info, ChunkBackend, EngineKind, HitRecord, Progress, RunEnd,
     SearchConfig, Session, CHARSET_NAME,
@@ -94,8 +95,9 @@ struct ProgressDto {
     eta_secs: Option<f64>,
     /// Fraction of [start, end) covered; None when no end is set.
     progress_ratio: Option<f64>,
-    /// next_counter / 62^key_len (whole key space), for the
-    /// progress bar when no explicit end is configured.
+    /// next_counter / key-space total (62^key_len, or the SJIS
+    /// space total as f64), for the progress bar when no
+    /// explicit end is configured.
     key_space_ratio: f64,
 }
 
@@ -141,7 +143,26 @@ struct SessionInfoDto {
     /// legacy sessions written before the record existed.
     engine: Option<String>,
     cpu_threads: Option<usize>,
+    /// Total key-space size, decimal string (Phase 13).
+    space_total: String,
     hits: Vec<HitDto>,
+}
+
+/// Key-space summary for the UI's key-settings card (Phase 13).
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SpaceInfoDto {
+    /// Enumerated byte length (fixed per scheme in SJIS mode).
+    byte_length: usize,
+    /// Character-count range across shapes (SJIS) or the fixed
+    /// key length (alnum62).
+    char_min: usize,
+    char_max: usize,
+    /// Number of shapes (1 for alnum62).
+    shapes: usize,
+    /// Total space size as a decimal string (u128; the SJIS B
+    /// total exceeds u64).
+    total: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -204,6 +225,13 @@ struct StartRequest {
     engine: String,
     /// CPU worker count when engine == "cpu".
     threads: Option<usize>,
+    /// Key mode (Phase 13): "alnum62" | "sjis". Absent = alnum62.
+    #[serde(default = "default_charset")]
+    charset: String,
+}
+
+fn default_charset() -> String {
+    "alnum62".to_string()
 }
 
 fn hit_dto(h: &HitRecord) -> HitDto {
@@ -215,8 +243,8 @@ fn hit_dto(h: &HitRecord) -> HitDto {
     }
 }
 
-fn progress_dto(p: &Progress, key_len: usize) -> ProgressDto {
-    let space = 62f64.powi(key_len as i32);
+fn progress_dto(p: &Progress, space_total: f64) -> ProgressDto {
+    let space = space_total;
     ProgressDto {
         state: p.state.clone(),
         next_counter: p.next_counter,
@@ -365,7 +393,7 @@ fn kind_engine(kind: &JobKind) -> EngineKind {
 /// we always forward).
 fn wire_callbacks(
     session: &mut Session,
-    key_len: usize,
+    space_total: f64,
     mut on_progress: impl FnMut(&ProgressDto) + Send + 'static,
     mut on_hit: impl FnMut(&HitDto) + Send + 'static,
 ) {
@@ -379,7 +407,7 @@ fn wire_callbacks(
         };
         if terminal || due {
             *last = Some(Instant::now());
-            on_progress(&progress_dto(p, key_len));
+            on_progress(&progress_dto(p, space_total));
         }
     }));
     session.set_hit_callback(Box::new(move |h: &HitRecord| {
@@ -439,8 +467,8 @@ fn run_job(
         }
     };
     session.verbose = false;
-    let key_len = session_info_key_len(&session);
-    wire_callbacks(&mut session, key_len, on_progress, on_hit);
+    let space_total = session_space_total(&session);
+    wire_callbacks(&mut session, space_total, on_progress, on_hit);
     match session.run(backend, stop) {
         Ok(end) => FinishedDto {
             state: match end {
@@ -463,15 +491,14 @@ fn run_job(
     }
 }
 
-fn session_info_key_len(session: &Session) -> usize {
-    // Key length is determined by the session's scheme config:
-    // scheme A sessions are always 8 (engine-enforced), scheme B
-    // defaults to 12. The DTO only needs it for the key-space
-    // ratio; read it back from the session directory's status.
-    let info = session_info(session.dir());
-    match info {
-        Ok(i) => i.key_length,
-        Err(_) => 12,
+fn session_space_total(session: &Session) -> f64 {
+    // The key-space total for the progress ratio, read back from
+    // the session directory (Phase 13: SessionInfo carries it as
+    // a decimal string — the SJIS totals exceed u64). Falls back
+    // to 62^12 if the info cannot be read.
+    match session_info(session.dir()) {
+        Ok(i) => i.space_total.parse::<f64>().unwrap_or(62f64.powi(12)),
+        Err(_) => 62f64.powi(12),
     }
 }
 
@@ -740,6 +767,12 @@ fn start_search(app: AppHandle, state: State<'_, AppState>, req: StartRequest) -
     if req.session_dir.trim().is_empty() {
         return Err("セッションフォルダを指定してください".to_string());
     }
+    if req.charset != "alnum62" && req.charset != "sjis" {
+        return Err(format!(
+            "文字種 '{}' は未対応です（alnum62 / sjis のいずれかを指定してください）",
+            req.charset
+        ));
+    }
     let key_len = if req.digits == 10 { 8 } else { 12 };
     let end = match (req.end_counter, req.max_trials) {
         (Some(e), _) => e,
@@ -750,7 +783,7 @@ fn start_search(app: AppHandle, state: State<'_, AppState>, req: StartRequest) -
     let cfg = SearchConfig {
         digits: req.digits,
         patterns: req.patterns,
-        charset_name: CHARSET_NAME.to_string(),
+        charset_name: req.charset.clone(),
         key_len,
         start: 0,
         end,
@@ -817,7 +850,9 @@ fn stop_search(state: State<'_, AppState>) -> bool {
 fn get_session_info(session_dir: String) -> Result<SessionInfoDto, String> {
     let dir = Path::new(&session_dir);
     let info = session_info(dir).map_err(|e| e.to_string())?;
-    let hits = trip_gpu::session::read_hits(dir, info.key_length)
+    let space = KeySpace::from_config(&info.charset, info.digits, info.key_length)
+        .ok_or_else(|| format!("文字種 '{}' のキー空間を構築できません", info.charset))?;
+    let hits = trip_gpu::session::read_hits(dir, &space)
         .map_err(|e| e.to_string())?
         .iter()
         .map(hit_dto)
@@ -840,7 +875,37 @@ fn get_session_info(session_dir: String) -> Result<SessionInfoDto, String> {
         resumable: info.resumable,
         engine: info.engine,
         cpu_threads: info.cpu_threads,
+        space_total: info.space_total,
         hits,
+    })
+}
+
+/// Key-space summary for a (charset, digits) pair (Phase 13):
+/// the UI shows the fixed byte length, the character range, the
+/// shape count and the total space in SJIS mode.
+#[tauri::command]
+fn get_space_info(charset: String, digits: u32) -> Result<SpaceInfoDto, String> {
+    let key_len = if digits == 10 { 8 } else { 12 };
+    let space = KeySpace::from_config(&charset, digits, key_len)
+        .ok_or_else(|| format!("文字種 '{}' は未対応です", charset))?;
+    Ok(match &space {
+        KeySpace::Alnum62 { key_len } => SpaceInfoDto {
+            byte_length: *key_len,
+            char_min: *key_len,
+            char_max: *key_len,
+            shapes: 1,
+            total: space.total().to_string(),
+        },
+        KeySpace::Sjis(sp) => {
+            let (lo, hi) = sp.char_count_range();
+            SpaceInfoDto {
+                byte_length: sp.byte_len,
+                char_min: lo,
+                char_max: hi,
+                shapes: sp.shapes.len(),
+                total: space.total().to_string(),
+            }
+        }
     })
 }
 
@@ -918,7 +983,11 @@ fn headless_oracle() -> i32 {
                 return 1;
             }
         };
-        let disk_hits = trip_gpu::session::read_hits(&dir, info.key_length).unwrap_or_default();
+        let space = KeySpace::from_config(&info.charset, info.digits, info.key_length);
+        let disk_hits = space
+            .as_ref()
+            .and_then(|sp| trip_gpu::session::read_hits(&dir, sp).ok())
+            .unwrap_or_default();
         let on_disk = disk_hits
             .iter()
             .any(|h| h.counter == want_counter && h.key == want_key && h.trip == want_trip);
@@ -1035,7 +1104,10 @@ fn headless_bench() -> i32 {
 /// Sorted (counter, key, trip, pattern) tuples of a session's
 /// recorded hits, for equivalence comparison.
 fn hit_tuples(dir: &Path, key_len: usize) -> Vec<(u64, String, String, String)> {
-    let mut v: Vec<(u64, String, String, String)> = trip_gpu::session::read_hits(dir, key_len)
+    // Headless checks use alnum62 sessions only (Phase 13 made
+    // read_hits take the key space).
+    let space = KeySpace::Alnum62 { key_len };
+    let mut v: Vec<(u64, String, String, String)> = trip_gpu::session::read_hits(dir, &space)
         .unwrap_or_default()
         .iter()
         .map(|h| (h.counter, h.key.clone(), h.trip.clone(), h.pattern.clone()))
@@ -1309,6 +1381,7 @@ fn main() {
             resume_search,
             stop_search,
             get_session_info,
+            get_space_info,
             start_benchmark,
             stop_benchmark
         ])

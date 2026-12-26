@@ -1181,3 +1181,101 @@ kernel void search_a_fast_multi(global ulong *hits,
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// SJIS multi-pattern search (Phase 13), SP-table fast variant.
+// The key space is the shape decomposition of
+// trip_core::keyspace (see src/keyspace.rs): this kernel handles
+// ONE shape per launch. Positions are given by per-position
+// parameter arrays: radix[i] (table size), width[i] (bytes per
+// token: 1, 2, or 3 = a lone lead byte occupying 1 byte),
+// byte_off[i], table_off[i] (offset into the concatenated byte
+// table singles_first ++ singles ++ pairs flattened ++ leads).
+// The local counter is a mixed-radix number whose least
+// significant digit is the LAST position. Hits are recorded as
+// counter_base + local counter, i.e. global counters.
+//
+// The DES key is the shape's bytes zero-padded to 8 (production
+// shapes are exactly 8 bytes). The salt follows the host rule
+// exactly for every key length: source bytes are (key + "H.")[1]
+// and [2], normalised per byte — see compute_trip_sjis_a. (The
+// 62-mode kernels above only ever see 8-byte keys, where the
+// padding never surfaces.)
+// ---------------------------------------------------------------------
+
+static void derive_key_sjis_a(ulong lcount, uint npos,
+                              global const uint *radix,
+                              global const uchar *width,
+                              global const uchar *byte_off,
+                              global const uint *table_off,
+                              global const uchar *tables,
+                              uchar *key) {
+    uint digits[16];
+    ulong c = lcount;
+    for (int i = (int)npos - 1; i >= 0; --i) {
+        digits[i] = (uint)(c % (ulong)radix[i]);
+        c /= (ulong)radix[i];
+    }
+    for (uint i = 0; i < npos; i++) {
+        uint w = (width[i] == 3u) ? 1u : (uint)width[i];
+        uint off = table_off[i] + digits[i] * w;
+        key[byte_off[i]] = tables[off];
+        if (width[i] == 2u) {
+            key[byte_off[i] + 1] = tables[off + 1];
+        }
+    }
+}
+
+static void compute_trip_sjis_a(const uchar *key, uint byte_len, uchar *trip_out) {
+    uchar salt_src[2];
+    for (uint i = 0; i < 2; i++) {
+        uint idx = i + 1;
+        if (idx < byte_len) {
+            salt_src[i] = key[idx];
+        } else if (idx == byte_len) {
+            salt_src[i] = (uchar)'H';
+        } else {
+            salt_src[i] = (uchar)'.';
+        }
+    }
+    uchar salt[2];
+    salt[0] = normalise_salt_byte(salt_src[0]);
+    salt[1] = normalise_salt_byte(salt_src[1]);
+    uint salt_value = alpha_index(salt[0]) + 64u * alpha_index(salt[1]);
+    ulong result = des_crypt_block_fast(key_to_u64(key), salt_value);
+    trip10(result, trip_out);
+}
+
+kernel void search_a_multi_sjis(global ulong *hits,
+                                global uint *hit_pat,
+                                global uint *hit_count,
+                                ulong local_start,
+                                ulong counter_base,
+                                uint byte_len,
+                                uint pat_count,
+                                global const uint *anchors,
+                                global const uint *plens,
+                                global const ulong *masks,
+                                uint capacity,
+                                global const uchar *tables,
+                                global const uint *radix,
+                                global const uchar *width,
+                                global const uchar *byte_off,
+                                global const uint *table_off,
+                                uint npos) {
+    ulong lcount = local_start + (ulong)get_global_id(0);
+    uchar key[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    derive_key_sjis_a(lcount, npos, radix, width, byte_off, table_off, tables, key);
+    uchar trip[10];
+    compute_trip_sjis_a(key, byte_len, trip);
+    for (uint p = 0; p < pat_count; p++) {
+        if (pattern_matches_a(trip, anchors[p], plens[p],
+                              masks + (size_t)p * 10u)) {
+            uint slot = atomic_inc(hit_count);
+            if (slot < capacity) {
+                hits[slot] = counter_base + lcount;
+                hit_pat[slot] = p;
+            }
+        }
+    }
+}

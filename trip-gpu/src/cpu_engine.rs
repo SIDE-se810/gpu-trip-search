@@ -24,10 +24,17 @@
 //!   batch when `TRIP_CPU_A_LEGACY=1` — use the Phase 6/7
 //!   byte-key path above; both paths are gated to identical
 //!   hit lists.
-//! - Scheme B (12-digit SHA-1): the `sha1` crate (with its `asm`
-//!   hardware path enabled on non-Windows targets — see
-//!   trip-core's Cargo.toml), one digest per candidate, the trip
-//!   built directly from the first 9 digest bytes (the first 12
+//! - Scheme B (12-digit SHA-1): two paths, selected by
+//!   [`BMode`] (environment `TRIP_CPU_B=shani|simd` wins; the
+//!   platform default is SIMD on AVX2 x86_64, the crate path
+//!   elsewhere). `Shani` is the Phase 6 path: the `sha1` crate
+//!   (with its `asm` hardware path enabled on non-Windows
+//!   targets — see trip-core's Cargo.toml), one digest per
+//!   candidate. `Simd` is Phase 14: the multi-buffer AVX2
+//!   SHA-1 ([`trip_core::sha1_simd`]), 8 candidates per batch,
+//!   gated by a >= 1M-key agreement harness against the crate
+//!   path (`test-sha1-simd`). Either way the trip is built
+//!   directly from the first 9 digest bytes (the first 12
 //!   Base64 chars depend on nothing else).
 //!
 //! Both paths match candidates with the same compiled-pattern
@@ -49,7 +56,9 @@ use std::time::{Duration, Instant};
 use trip_core::des_bitslice::crypt_batch_64;
 use trip_core::des_bitslice_simd::{crypt_batch_simd, simd_usable, SIMD_LANES};
 use trip_core::des_search::{fused_search_64, fused_search_simd, Prefilter};
+use trip_core::des_search_sjis::{sjis_fused_search_64, sjis_fused_search_simd};
 use trip_core::keymap::{KeyOdometer, CHARSET};
+use trip_core::keyspace::{KeySpace, ShapeOdometer, SjisSpace};
 use trip_core::pattern::{compile_all, CompiledPattern, SchemeKind};
 use trip_core::scheme_a_salt;
 
@@ -127,6 +136,7 @@ fn platform_default_a_mode() -> AMode {
 pub struct CpuEngine {
     threads: usize,
     a_mode: AMode,
+    b_mode: BMode,
     fused: bool,
     affinity: Option<Vec<usize>>,
 }
@@ -137,10 +147,22 @@ impl CpuEngine {
     }
 
     pub fn with_a_mode(threads: usize, a_mode: AMode) -> CpuEngine {
+        CpuEngine::with_modes(threads, a_mode, BMode::resolved())
+    }
+
+    pub fn with_b_mode(threads: usize, b_mode: BMode) -> CpuEngine {
+        CpuEngine::with_modes(threads, AMode::resolved(), b_mode)
+    }
+
+    pub fn with_modes(threads: usize, a_mode: AMode, b_mode: BMode) -> CpuEngine {
         // A Simd request on a machine without the CPU feature
         // degrades to Scalar rather than failing.
         let a_mode = match a_mode {
             AMode::Simd if !simd_usable() => AMode::Scalar,
+            m => m,
+        };
+        let b_mode = match b_mode {
+            BMode::Simd if !trip_core::sha1_simd::sha1_simd_usable() => BMode::Shani,
             m => m,
         };
         let threads = threads.max(1);
@@ -148,6 +170,7 @@ impl CpuEngine {
         CpuEngine {
             threads,
             a_mode,
+            b_mode,
             fused: std::env::var("TRIP_CPU_A_LEGACY").ok().as_deref() != Some("1"),
             affinity,
         }
@@ -159,6 +182,10 @@ impl CpuEngine {
 
     pub fn a_mode(&self) -> AMode {
         self.a_mode
+    }
+
+    pub fn b_mode(&self) -> BMode {
+        self.b_mode
     }
 
     /// The logical CPUs the workers are pinned to (one per
@@ -444,13 +471,9 @@ fn linux_physical_cores() -> Option<usize> {
 const B64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Scheme B trip bytes for one key: SHA-1 over the key, Base64 of
-/// the raw digest, first 12 chars, `+` -> `.` — exactly
-/// `trip_core::trip_sha1::trip_sha1`, but allocation-free and
-/// reading only the first 9 digest bytes (12 Base64 chars x 6
-/// bits = 72 bits).
-fn trip_b_bytes(key: &[u8]) -> [u8; 12] {
-    let digest = Sha1::digest(key);
+/// The 12 trip chars from a SHA-1 digest's first 9 bytes
+/// (12 Base64 chars x 6 bits = 72 bits): Base64, `+` -> `.`.
+fn trip_from_digest(digest: &[u8]) -> [u8; 12] {
     let mut out = [0u8; 12];
     // 12 Base64 chars = 3 groups of (3 bytes -> 4 chars).
     for g in 0..3 {
@@ -465,23 +488,144 @@ fn trip_b_bytes(key: &[u8]) -> [u8; 12] {
     out
 }
 
+/// Scheme B trip bytes for one key: SHA-1 over the key, Base64 of
+/// the raw digest, first 12 chars, `+` -> `.` — exactly
+/// `trip_core::trip_sha1::trip_sha1`, but allocation-free and
+/// reading only the first 9 digest bytes. This is the Phase 14
+/// correctness oracle for the multi-buffer path.
+fn trip_b_bytes(key: &[u8]) -> [u8; 12] {
+    trip_from_digest(&Sha1::digest(key))
+}
+
+/// Trips of 8 keys via the multi-buffer SIMD SHA-1
+/// ([`trip_core::sha1_simd`], Phase 14). `None` when the SIMD
+/// path is unusable here or a key exceeds its 55-byte
+/// single-block scope; the caller then uses [`trip_b_bytes`]
+/// per key.
+fn trip_b_batch8(keys: &[&[u8]; 8]) -> Option<[[u8; 12]; 8]> {
+    let digests = trip_core::sha1_simd::sha1_multi_8(keys)?;
+    let mut out = [[0u8; 12]; 8];
+    for (lane, d) in digests.iter().enumerate() {
+        out[lane] = trip_from_digest(d);
+    }
+    Some(out)
+}
+
+/// Which SHA-1 implementation the CPU engine's scheme B path
+/// uses (Phase 14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BMode {
+    /// The `sha1` crate per key (single-stream; SHA-NI where
+    /// the crate uses it). The pre-Phase 14 path and the
+    /// permanent fallback.
+    Shani,
+    /// Multi-buffer AVX2 SHA-1, 8 keys per batch
+    /// ([`trip_core::sha1_simd`]). Only in effect where
+    /// [`trip_core::sha1_simd::sha1_simd_usable`] holds;
+    /// requesting it elsewhere degrades to `Shani`.
+    Simd,
+}
+
+impl BMode {
+    /// Short label for logs and bench output.
+    pub fn label(&self) -> String {
+        match self {
+            BMode::Shani => "shani".to_string(),
+            BMode::Simd => "simd8".to_string(),
+        }
+    }
+
+    /// Default resolution: the `TRIP_CPU_B` environment
+    /// variable (`shani` / `simd`) wins; otherwise SIMD where
+    /// usable (the Phase 14 measurements put it far ahead on
+    /// AVX2 machines), the crate path elsewhere. muse-node
+    /// (aarch64) has no SIMD path and always lands on `Shani`.
+    pub fn resolved() -> BMode {
+        match std::env::var("TRIP_CPU_B").ok().as_deref() {
+            Some("shani") => return BMode::Shani,
+            Some("simd") if trip_core::sha1_simd::sha1_simd_usable() => return BMode::Simd,
+            Some("simd") => return BMode::Shani,
+            _ => {}
+        }
+        if trip_core::sha1_simd::sha1_simd_usable() {
+            BMode::Simd
+        } else {
+            BMode::Shani
+        }
+    }
+}
+
+/// Match one computed trip against the pattern set, recording
+/// `(counter, pattern index)` hits.
+fn match_trip(
+    hits: &mut Vec<(u64, u32)>,
+    counter: u64,
+    trip: &[u8; 12],
+    compiled: &[CompiledPattern],
+) {
+    for (pi, pat) in compiled.iter().enumerate() {
+        if pat.matches(trip) {
+            hits.push((counter, pi as u32));
+        }
+    }
+}
+
 fn search_b_range(
     start: u64,
     n: usize,
     key_len: usize,
     compiled: &[CompiledPattern],
+    mode: BMode,
 ) -> Vec<(u64, u32)> {
     let mut hits = Vec::new();
     let mut odo = KeyOdometer::new(CHARSET, key_len);
     odo.seek(start);
-    for i in 0..n {
-        let trip = trip_b_bytes(odo.key());
-        for (pi, pat) in compiled.iter().enumerate() {
-            if pat.matches(&trip) {
-                hits.push((start + i as u64, pi as u32));
+    // Phase 14: in Simd mode, hash 8 keys per multi-buffer
+    // batch. Tail lanes are padded with the last real key and
+    // never matched (the DES SIMD tail rule), so the counter
+    // accounting stays exact. Keys longer than the
+    // multi-buffer scope (55 bytes) always take the per-key
+    // path, as does the whole range in Shani mode.
+    let batched = mode == BMode::Simd && key_len <= 55;
+    let mut keybuf = [[0u8; 55]; 8];
+    let mut done = 0usize;
+    while done < n {
+        let batch = (n - done).min(8);
+        if batched {
+            for l in 0..8 {
+                if l < batch {
+                    keybuf[l][..key_len].copy_from_slice(odo.key());
+                    odo.increment();
+                } else {
+                    keybuf[l] = keybuf[batch - 1];
+                }
+            }
+            let refs: [&[u8]; 8] = std::array::from_fn(|l| &keybuf[l][..key_len]);
+            match trip_b_batch8(&refs) {
+                Some(trips) => {
+                    for l in 0..batch {
+                        match_trip(&mut hits, start + (done + l) as u64, &trips[l], compiled);
+                    }
+                }
+                None => {
+                    // The SIMD path declined mid-run (not
+                    // expected after the mode's usable check,
+                    // but stay correct): redo this batch per
+                    // key from the buffered keys.
+                    for l in 0..batch {
+                        let trip = trip_b_bytes(&keybuf[l][..key_len]);
+                        match_trip(&mut hits, start + (done + l) as u64, &trip, compiled);
+                    }
+                }
+            }
+        } else {
+            for i in 0..batch {
+                let trip = trip_b_bytes(odo.key());
+                match_trip(&mut hits, start + (done + i) as u64, &trip, compiled);
+                odo.increment();
             }
         }
-        odo.increment();
+        done += batch;
     }
     hits
 }
@@ -576,6 +720,216 @@ fn search_a_range(
     hits
 }
 
+/// One piece of SJIS work (Phase 13): a contiguous run of local
+/// counters inside one shape. `global_base` is the global
+/// counter of `local_start`, so hits map back with a plain add.
+#[derive(Debug, Clone, Copy)]
+struct SjisItem {
+    shape: usize,
+    local_start: u64,
+    global_base: u64,
+    count: usize,
+}
+
+/// Split the segments covering `[start, start+n)` into
+/// ~`threads` pieces per segment (a segment smaller than the
+/// thread count stays whole; items are the unit the item-parallel
+/// runner distributes).
+fn sjis_items(space: &SjisSpace, start: u64, n: u64, threads: usize) -> Vec<SjisItem> {
+    let mut items = Vec::new();
+    for seg in space.segments(start, n) {
+        let pieces = (threads as u64).max(1).min(seg.count.max(1));
+        let per = seg.count.div_ceil(pieces).max(1);
+        let mut done = 0u64;
+        while done < seg.count {
+            let c = per.min(seg.count - done);
+            items.push(SjisItem {
+                shape: seg.shape,
+                local_start: seg.local_start + done,
+                global_base: seg.global_start + done,
+                count: c as usize,
+            });
+            done += c;
+        }
+    }
+    items
+}
+
+/// Run `f` over work items, distributed round-robin over
+/// `threads` scoped threads (worker `t` pins to `affinity[t]`
+/// when present, mirroring [`parallel`]). Results are
+/// concatenated in worker order; the session sorts hits anyway.
+fn parallel_items<T, F>(items: Vec<T>, threads: usize, affinity: Option<&[usize]>, f: F) -> Vec<(u64, u32)>
+where
+    T: Sync,
+    F: Fn(&T) -> Vec<(u64, u32)> + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let threads = threads.max(1).min(items.len());
+    let mut buckets: Vec<Vec<&T>> = vec![Vec::new(); threads];
+    for (i, item) in items.iter().enumerate() {
+        buckets[i % threads].push(item);
+    }
+    let f = &f;
+    let mut out = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for (t, bucket) in buckets.into_iter().enumerate() {
+            handles.push(scope.spawn(move || {
+                if let Some(reps) = affinity {
+                    if let Some(&cpu) = reps.get(t) {
+                        pin_current_thread(cpu);
+                    }
+                }
+                let mut hits = Vec::new();
+                for item in bucket {
+                    hits.extend(f(item));
+                }
+                hits
+            }));
+        }
+        for h in handles {
+            out.extend(h.join().expect("CPU search worker panicked"));
+        }
+    });
+    out
+}
+
+/// Scheme B over one SJIS work item: walk the shape odometer
+/// and SHA-1 each key (the B analogue of [`search_b_range`]),
+/// with the same Phase 14 batching and tail rule.
+fn search_b_range_sjis(
+    space: &SjisSpace,
+    item: &SjisItem,
+    compiled: &[CompiledPattern],
+    mode: BMode,
+) -> Vec<(u64, u32)> {
+    let mut hits = Vec::new();
+    let mut odo = ShapeOdometer::new(space, item.shape, item.local_start);
+    let key_len = space.byte_len;
+    let batched = mode == BMode::Simd && key_len <= 55;
+    let mut keybuf = [[0u8; 55]; 8];
+    let mut done = 0usize;
+    while done < item.count {
+        let batch = (item.count - done).min(8);
+        if batched {
+            for l in 0..8 {
+                if l < batch {
+                    keybuf[l][..key_len].copy_from_slice(odo.key());
+                    odo.advance();
+                } else {
+                    keybuf[l] = keybuf[batch - 1];
+                }
+            }
+            let refs: [&[u8]; 8] = std::array::from_fn(|l| &keybuf[l][..key_len]);
+            match trip_b_batch8(&refs) {
+                Some(trips) => {
+                    for l in 0..batch {
+                        match_trip(
+                            &mut hits,
+                            item.global_base + (done + l) as u64,
+                            &trips[l],
+                            compiled,
+                        );
+                    }
+                }
+                None => {
+                    for l in 0..batch {
+                        let trip = trip_b_bytes(&keybuf[l][..key_len]);
+                        match_trip(
+                            &mut hits,
+                            item.global_base + (done + l) as u64,
+                            &trip,
+                            compiled,
+                        );
+                    }
+                }
+            }
+        } else {
+            for i in 0..batch {
+                let trip = trip_b_bytes(odo.key());
+                match_trip(&mut hits, item.global_base + (done + i) as u64, &trip, compiled);
+                odo.advance();
+            }
+        }
+        done += batch;
+    }
+    hits
+}
+
+/// Scheme A over one SJIS work item: the fused path
+/// ([`trip_core::des_search_sjis`]) where the batch window is
+/// salt-uniform, the Phase 6/7 byte-key path otherwise — the
+/// exact structure of [`search_a_range`], generalised to shape
+/// counters. Keys shorter than 8 bytes (only possible in
+/// test spaces; production A shapes are exactly 8 bytes) are
+/// zero-padded into the DES batch and salted by the reference
+/// `scheme_a_salt`, matching `trip_core::generate`.
+#[allow(clippy::too_many_arguments)]
+fn search_a_range_sjis(
+    space: &SjisSpace,
+    item: &SjisItem,
+    compiled: &[CompiledPattern],
+    mode: AMode,
+    fused: bool,
+    prefilter: Option<&Prefilter>,
+) -> Vec<(u64, u32)> {
+    let mut hits = Vec::new();
+    let mut odo = ShapeOdometer::new(space, item.shape, item.local_start);
+    let batch_max = match mode {
+        AMode::Scalar => 64,
+        AMode::Simd => SIMD_LANES.max(64),
+    };
+    let mut keys = vec![[0u8; 8]; batch_max];
+    let mut salts = vec![[0u8; 2]; batch_max];
+    let mut done = 0usize;
+    while done < item.count {
+        let batch = (item.count - done).min(batch_max);
+        let local = item.local_start + done as u64;
+        let global = item.global_base + done as u64;
+        if fused {
+            let fused_hits = match mode {
+                AMode::Scalar => {
+                    sjis_fused_search_64(space, item.shape, local, global, batch, compiled, prefilter)
+                }
+                AMode::Simd => {
+                    sjis_fused_search_simd(space, item.shape, local, global, batch, compiled, prefilter)
+                }
+            };
+            if let Some(h) = fused_hits {
+                hits.extend(h);
+                done += batch;
+                continue;
+            }
+            odo.seek(local);
+        }
+        for l in 0..batch_max {
+            if l < batch {
+                let k = odo.key();
+                keys[l][..k.len()].copy_from_slice(k);
+                salts[l] = scheme_a_salt(k);
+                odo.advance();
+            } else {
+                keys[l] = keys[batch - 1];
+                salts[l] = salts[batch - 1];
+            }
+        }
+        let enc = crypt_a_batch(mode, &keys, &salts);
+        for l in 0..batch {
+            let trip = &enc[l][1..11];
+            for (pi, pat) in compiled.iter().enumerate() {
+                if pat.matches(trip) {
+                    hits.push((global + l as u64, pi as u32));
+                }
+            }
+        }
+        done += batch;
+    }
+    hits
+}
+
 /// Split `[0, n)` into `threads` contiguous parts and run `f`
 /// over each on its own scoped thread, concatenating the results
 /// in range order. When `affinity` is present, worker `t` first
@@ -624,14 +978,25 @@ impl ChunkBackend for CpuEngine {
         &self,
         start: u64,
         n: usize,
-        key_len: u32,
+        space: &KeySpace,
         _flat: &FlatPatterns,
         compiled: &[CompiledPattern],
     ) -> Result<(Vec<(u64, u32)>, u32, Duration), BoxErr> {
         let t0 = Instant::now();
-        let hits = parallel(n, self.threads, self.affinity.as_deref(), |off, count| {
-            search_b_range(start + off, count, key_len as usize, compiled)
-        });
+        let b_mode = self.b_mode;
+        let hits = match space {
+            KeySpace::Alnum62 { key_len } => {
+                parallel(n, self.threads, self.affinity.as_deref(), |off, count| {
+                    search_b_range(start + off, count, *key_len, compiled, b_mode)
+                })
+            }
+            KeySpace::Sjis(sp) => {
+                let items = sjis_items(sp, start, n as u64, self.threads);
+                parallel_items(items, self.threads, self.affinity.as_deref(), |item| {
+                    search_b_range_sjis(sp, item, compiled, b_mode)
+                })
+            }
+        };
         let total = hits.len() as u32;
         Ok((hits, total, t0.elapsed()))
     }
@@ -640,6 +1005,7 @@ impl ChunkBackend for CpuEngine {
         &self,
         start: u64,
         n: usize,
+        space: &KeySpace,
         _flat: &FlatPatterns,
         compiled: &[CompiledPattern],
     ) -> Result<(Vec<(u64, u32)>, u32, Duration), BoxErr> {
@@ -655,9 +1021,23 @@ impl ChunkBackend for CpuEngine {
         } else {
             None
         };
-        let hits = parallel(n, self.threads, self.affinity.as_deref(), move |off, count| {
-            search_a_range(start + off, count, compiled, mode, fused, prefilter.as_ref())
-        });
+        let hits = match space {
+            KeySpace::Alnum62 { .. } => parallel(
+                n,
+                self.threads,
+                self.affinity.as_deref(),
+                move |off, count| {
+                    search_a_range(start + off, count, compiled, mode, fused, prefilter.as_ref())
+                },
+            ),
+            KeySpace::Sjis(sp) => {
+                let items = sjis_items(sp, start, n as u64, self.threads);
+                let pf = prefilter.as_ref();
+                parallel_items(items, self.threads, self.affinity.as_deref(), move |item| {
+                    search_a_range_sjis(sp, item, compiled, mode, fused, pf)
+                })
+            }
+        };
         let total = hits.len() as u32;
         Ok((hits, total, t0.elapsed()))
     }
@@ -679,11 +1059,18 @@ pub fn bench_cpu() -> Result<(), BoxErr> {
     if logical != thread_counts[0] {
         thread_counts.push(logical);
     }
+    // Phase 14: a single-thread line as well, for per-thread
+    // rate derivation (the multi-buffer SHA-1 comparison is
+    // cleanest per thread).
+    if !thread_counts.contains(&1) {
+        thread_counts.insert(0, 1);
+    }
     println!(
-        "BENCH_CPU_INFO simd_usable={} simd_lanes={} dispatched_a={} physical_cores={} affinity_default={}",
+        "BENCH_CPU_INFO simd_usable={} simd_lanes={} dispatched_a={} dispatched_b={} physical_cores={} affinity_default={}",
         simd_usable(),
         SIMD_LANES,
         AMode::resolved().label(),
+        BMode::resolved().label(),
         physical_core_count()
             .map(|n| n.to_string())
             .unwrap_or_else(|| "unknown".to_string()),
@@ -701,26 +1088,41 @@ pub fn bench_cpu() -> Result<(), BoxErr> {
     let flat_a = FlatPatterns::from_compiled(&pat_a);
     let probe = 1usize << 20;
     for &threads in &thread_counts {
-        // Scheme B (DES batch choice does not apply).
+        // Scheme B (Phase 14): the dispatched SHA-1 path first,
+        // then the other path as well whenever a usable SIMD
+        // path exists, so the multi-buffer-vs-crate comparison
+        // is same-binary, same-session (mirrors scheme A below).
         let engine = CpuEngine::new(threads);
-        let run_b = |n: usize| -> Result<f64, BoxErr> {
-            let t0 = Instant::now();
-            engine.search_b_multi(0, n, 12, &flat_b, &pat_b)?;
-            Ok(t0.elapsed().as_secs_f64())
-        };
-        let probe_rate = probe as f64 / run_b(probe)?;
-        let target = ((probe_rate * 3.0) as usize).clamp(1 << 20, 1 << 27);
-        let secs = run_b(target)?;
-        let rate = target as f64 / secs;
-        println!(
-            "BENCH_CPU_{} threads={} range={} secs={:.3} trips_per_sec={:.0} mtrips={:.2}",
-            SchemeKind::B.csv_name(),
-            threads,
-            target,
-            secs,
-            rate,
-            rate / 1e6
-        );
+        let mut b_modes = vec![engine.b_mode()];
+        if trip_core::sha1_simd::sha1_simd_usable() {
+            for m in [BMode::Simd, BMode::Shani] {
+                if !b_modes.contains(&m) {
+                    b_modes.push(m);
+                }
+            }
+        }
+        for b_mode in b_modes {
+            let engine_b = CpuEngine::with_b_mode(threads, b_mode);
+            let run_b = |n: usize| -> Result<f64, BoxErr> {
+                let t0 = Instant::now();
+                engine_b.search_b_multi(0, n, &KeySpace::Alnum62 { key_len: 12 }, &flat_b, &pat_b)?;
+                Ok(t0.elapsed().as_secs_f64())
+            };
+            let probe_rate = probe as f64 / run_b(probe)?;
+            let target = ((probe_rate * 3.0) as usize).clamp(1 << 20, 1 << 27);
+            let secs = run_b(target)?;
+            let rate = target as f64 / secs;
+            println!(
+                "BENCH_CPU_{} threads={} bmode={} range={} secs={:.3} trips_per_sec={:.0} mtrips={:.2}",
+                SchemeKind::B.csv_name(),
+                threads,
+                b_mode.label(),
+                target,
+                secs,
+                rate,
+                rate / 1e6
+            );
+        }
         // Scheme A: the dispatched mode first, then the other
         // mode as well whenever a usable SIMD path exists, so
         // the comparison stays visible on every platform (on
@@ -738,7 +1140,7 @@ pub fn bench_cpu() -> Result<(), BoxErr> {
             let engine_a = CpuEngine::with_a_mode(threads, mode);
             let run_a = |n: usize| -> Result<f64, BoxErr> {
                 let t0 = Instant::now();
-                engine_a.search_a_multi(0, n, &flat_a, &pat_a)?;
+                engine_a.search_a_multi(0, n, &KeySpace::Alnum62 { key_len: 8 }, &flat_a, &pat_a)?;
                 Ok(t0.elapsed().as_secs_f64())
             };
             let probe_rate = probe as f64 / run_a(probe)?;
@@ -910,7 +1312,7 @@ pub fn profile_a() -> Result<(), BoxErr> {
         let engine = CpuEngine::with_a_mode(1, AMode::Simd);
         let n = 1usize << 20;
         let t0 = Instant::now();
-        engine.search_a_multi(0, n, &flat_a, &pat_a)?;
+        engine.search_a_multi(0, n, &KeySpace::Alnum62 { key_len: 8 }, &flat_a, &pat_a)?;
         let engine_ns = t0.elapsed().as_nanos() as f64 / n as f64;
         println!(
             "PROFILE_A width=256 fill={:.1} crypt={:.1} enc25={:.1} enc0={:.1} enc0_zeroblock={:.1} enc0_randblock={:.1} core~{:.1} conv~{:.1} extract={:.1} match={:.1} engine1t_ns={:.1} (ns/candidate)",
@@ -956,7 +1358,7 @@ pub fn profile_a() -> Result<(), BoxErr> {
         let engine = CpuEngine::with_a_mode(1, AMode::Scalar);
         let n = 1usize << 20;
         let t0 = Instant::now();
-        engine.search_a_multi(0, n, &flat_a, &pat_a)?;
+        engine.search_a_multi(0, n, &KeySpace::Alnum62 { key_len: 8 }, &flat_a, &pat_a)?;
         let engine_ns = t0.elapsed().as_nanos() as f64 / n as f64;
         println!(
             "PROFILE_A width=64 fill={:.1} crypt={:.1} engine1t_ns={:.1} (ns/candidate)",
@@ -972,6 +1374,139 @@ pub fn profile_a() -> Result<(), BoxErr> {
 /// sweep. This is the on-device correctness gate for builds
 /// that cannot run the trip-core test suite (muse-node, where
 /// nothing is compiled). Returns Err on the first mismatch.
+/// `test-sha1-simd` mode (Phase 14): the agreement harness for
+/// the multi-buffer SHA-1. >= 1M keys — random plus structured
+/// (62-mode-shaped, SJIS double-byte and mixed 12-byte keys,
+/// every supported length, the padding edges) — must produce
+/// bit-identical trips through [`trip_b_batch8`] and the
+/// oracle [`trip_b_bytes`]. This gates the engine integration:
+/// the Simd B path only ever runs after this agreement holds.
+pub fn test_sha1_simd() -> Result<(), BoxErr> {
+    if !trip_core::sha1_simd::sha1_simd_usable() {
+        println!("SHA1_SIMD_TEST usable=false (no AVX2 path on this machine/build)");
+        return Ok(());
+    }
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+    }
+    let mut rng = Lcg(0x243F6A8885A308D3);
+    const LEADS: [u8; 6] = [0x81, 0x82, 0x88, 0x9F, 0xE0, 0xEA];
+    const TRAILS: [u8; 5] = [0x40, 0x7E, 0x81, 0xA0, 0xFC];
+    // 131,072 batches x 8 lanes = 1,048,576 keys.
+    let batches = 131_072usize;
+    let mut checked = 0usize;
+    for b in 0..batches {
+        let mut owned = [[0u8; 55]; 8];
+        let mut lens = [0usize; 8];
+        for l in 0..8 {
+            let class = (b + l) % 8;
+            let len = match class {
+                // 62-mode-shaped 12-byte keys.
+                0 => {
+                    for i in 0..12 {
+                        owned[l][i] = CHARSET[(rng.next() % 62) as usize];
+                    }
+                    12
+                }
+                // SJIS double-byte 12-byte keys.
+                1 => {
+                    for p in 0..6 {
+                        owned[l][2 * p] = LEADS[(rng.next() % 6) as usize];
+                        owned[l][2 * p + 1] = TRAILS[(rng.next() % 5) as usize];
+                    }
+                    12
+                }
+                // SJIS mixed: singles, halfwidth, pairs.
+                2 => {
+                    let mut i = 0;
+                    while i < 12 {
+                        match rng.next() % 3 {
+                            0 if i + 1 < 12 => {
+                                owned[l][i] = LEADS[(rng.next() % 6) as usize];
+                                owned[l][i + 1] = TRAILS[(rng.next() % 5) as usize];
+                                i += 2;
+                            }
+                            1 => {
+                                owned[l][i] = 0xA1 + (rng.next() % 0x3F) as u8;
+                                i += 1;
+                            }
+                            _ => {
+                                owned[l][i] = 0x21 + (rng.next() % 0x5E) as u8;
+                                i += 1;
+                            }
+                        }
+                    }
+                    12
+                }
+                // Random bytes, production length.
+                3 => {
+                    for i in 0..12 {
+                        owned[l][i] = rng.next() as u8;
+                    }
+                    12
+                }
+                // Random length 0..=55, random bytes.
+                4 => {
+                    let n = (rng.next() % 56) as usize;
+                    for i in 0..n {
+                        owned[l][i] = rng.next() as u8;
+                    }
+                    n
+                }
+                // Max-length keys.
+                5 => {
+                    for i in 0..55 {
+                        owned[l][i] = rng.next() as u8;
+                    }
+                    55
+                }
+                // Padding edges.
+                6 => [0usize, 1, 54, 55][(b / 8 + l) % 4],
+                // 8-byte keys (the other production byte length).
+                _ => {
+                    for i in 0..8 {
+                        owned[l][i] = rng.next() as u8;
+                    }
+                    8
+                }
+            };
+            if class == 6 {
+                for i in 0..len {
+                    owned[l][i] = rng.next() as u8;
+                }
+            }
+            lens[l] = len;
+        }
+        let refs: [&[u8]; 8] = std::array::from_fn(|l| &owned[l][..lens[l]]);
+        let got = trip_b_batch8(&refs)
+            .ok_or("SHA1 SIMD path declined a batch inside its stated scope")?;
+        for l in 0..8 {
+            let want = trip_b_bytes(&owned[l][..lens[l]]);
+            if got[l] != want {
+                return Err(format!(
+                    "SHA1 SIMD mismatch: batch {} lane {} key {:?}: simd {:?} vs oracle {:?}",
+                    b,
+                    l,
+                    &owned[l][..lens[l]],
+                    String::from_utf8_lossy(&got[l]),
+                    String::from_utf8_lossy(&want),
+                )
+                .into());
+            }
+            checked += 1;
+        }
+    }
+    println!("SHA1_SIMD_TEST checked={} ok=true", checked);
+    Ok(())
+}
+
 pub fn test_des_simd() -> Result<(), BoxErr> {
     use trip_core::des_crypt::ALPHABET;
     if !simd_usable() {
@@ -1104,7 +1639,7 @@ mod tests {
         for threads in [1usize, 4] {
             let engine = CpuEngine::new(threads);
             let (hits, total, _) = engine
-                .search_a_multi(7_000_000, 200_000, &flat_a, &pat_a)
+                .search_a_multi(7_000_000, 200_000, &KeySpace::Alnum62 { key_len: 8 }, &flat_a, &pat_a)
                 .unwrap();
             assert_eq!(total as usize, hits.len());
             assert!(
@@ -1126,7 +1661,7 @@ mod tests {
         let flat_b = FlatPatterns::from_compiled(&pat_b);
         let engine = CpuEngine::new(4);
         let (hits, _, _) = engine
-            .search_b_multi(29_000_000, 1_000_000, 12, &flat_b, &pat_b)
+            .search_b_multi(29_000_000, 1_000_000, &KeySpace::Alnum62 { key_len: 12 }, &flat_b, &pat_b)
             .unwrap();
         assert!(hits.contains(&(29_405_010, 0)), "hits {:?}", hits);
     }
@@ -1164,7 +1699,7 @@ mod tests {
         }
         for mode in modes {
             let engine = CpuEngine::with_a_mode(3, mode);
-            let (hits, total, _) = engine.search_a_multi(start, n, &flat, &pats).unwrap();
+            let (hits, total, _) = engine.search_a_multi(start, n, &KeySpace::Alnum62 { key_len: 8 }, &flat, &pats).unwrap();
             assert_eq!(total as usize, hits.len());
             assert_eq!(hits, want, "mode {}", mode.label());
         }
@@ -1198,19 +1733,21 @@ mod tests {
                 let legacy = CpuEngine {
                     threads: 3,
                     a_mode: mode,
+                    b_mode: BMode::Shani,
                     fused: false,
                     affinity: None,
                 };
                 let fused_e = CpuEngine {
                     threads: 3,
                     a_mode: mode,
+                    b_mode: BMode::Shani,
                     fused: true,
                     affinity: None,
                 };
                 let (h_legacy, _, _) =
-                    legacy.search_a_multi(start, n, &flat, &pats).unwrap();
+                    legacy.search_a_multi(start, n, &KeySpace::Alnum62 { key_len: 8 }, &flat, &pats).unwrap();
                 let (h_fused, _, _) =
-                    fused_e.search_a_multi(start, n, &flat, &pats).unwrap();
+                    fused_e.search_a_multi(start, n, &KeySpace::Alnum62 { key_len: 8 }, &flat, &pats).unwrap();
                 assert_eq!(
                     h_fused, h_legacy,
                     "mode {} range {}+{}",
@@ -1271,13 +1808,13 @@ mod tests {
         let flat = FlatPatterns::from_compiled(&pats);
         let scalar = CpuEngine::with_a_mode(3, AMode::Scalar);
         let (h_scalar, _, _) = scalar
-            .search_a_multi(7_000_003, 200_011, &flat, &pats)
+            .search_a_multi(7_000_003, 200_011, &KeySpace::Alnum62 { key_len: 8 }, &flat, &pats)
             .unwrap();
         assert!(!h_scalar.is_empty());
         if simd_usable() {
             let simd = CpuEngine::with_a_mode(3, AMode::Simd);
             let (h_simd, _, _) = simd
-                .search_a_multi(7_000_003, 200_011, &flat, &pats)
+                .search_a_multi(7_000_003, 200_011, &KeySpace::Alnum62 { key_len: 8 }, &flat, &pats)
                 .unwrap();
             assert_eq!(h_scalar, h_simd);
         }

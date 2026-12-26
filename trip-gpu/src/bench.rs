@@ -119,10 +119,10 @@ pub fn run_benchmark(
     let search = |start: u64| -> GpuResult<(u32, Duration)> {
         let (_pairs, total, dur) = match scheme {
             SchemeKind::B => {
-                ChunkBackend::search_b_multi(backend, start, chunk, crate::KEY_LEN as u32, &flat, &compiled)?
+                ChunkBackend::search_b_multi(backend, start, chunk, &trip_core::keyspace::KeySpace::Alnum62 { key_len: crate::KEY_LEN }, &flat, &compiled)?
             }
             SchemeKind::A => {
-                ChunkBackend::search_a_multi(backend, start, chunk, &flat, &compiled)?
+                ChunkBackend::search_a_multi(backend, start, chunk, &trip_core::keyspace::KeySpace::Alnum62 { key_len: 8 }, &flat, &compiled)?
             }
         };
         Ok((total, dur))

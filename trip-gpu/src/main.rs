@@ -572,6 +572,71 @@ fn bench_a(gpu: &Gpu) -> GpuResult<()> {
     Ok(())
 }
 
+/// Phase 13 performance gate: SJIS-mode throughput vs 62-mode,
+/// same pattern (`zzzzzzzz`, hit-free), same backends, measured
+/// back to back. GPU chunks mirror bench.rs (B 2^28, A 2^26);
+/// CPU chunks are the CPU session defaults. One warm-up chunk
+/// per line, excluded from the numbers.
+fn bench_space(
+    backend: &dyn session::ChunkBackend,
+    scheme: trip_core::pattern::SchemeKind,
+    space: &trip_core::keyspace::KeySpace,
+    chunk: usize,
+    chunks: usize,
+) -> GpuResult<f64> {
+    use trip_core::pattern::{Pattern, SchemeKind};
+    let compiled = vec![Pattern::parse("zzzzzzzz")
+        .and_then(|p| p.compile(scheme))
+        .map_err(|e| format!("bench pattern: {}", e))?];
+    let flat = FlatPatterns::from_compiled(&compiled);
+    let mut counters = 0u64;
+    let mut secs = 0f64;
+    for i in 0..=chunks {
+        let start = i as u64 * chunk as u64;
+        let (_, total, dur) = match scheme {
+            SchemeKind::B => backend.search_b_multi(start, chunk, space, &flat, &compiled)?,
+            SchemeKind::A => backend.search_a_multi(start, chunk, space, &flat, &compiled)?,
+        };
+        if total != 0 {
+            return Err("sjis-bench pattern produced hits; refusing to report a rate".into());
+        }
+        if i > 0 {
+            counters += chunk as u64;
+            secs += dur.as_secs_f64();
+        }
+    }
+    Ok(counters as f64 / secs)
+}
+
+fn sjis_bench(gpu: &Gpu) -> GpuResult<()> {
+    use trip_core::keyspace::KeySpace;
+    use trip_core::pattern::SchemeKind;
+    let alnum_b = KeySpace::Alnum62 { key_len: 12 };
+    let alnum_a = KeySpace::Alnum62 { key_len: 8 };
+    let sjis_b = KeySpace::from_config("sjis", 12, 12).ok_or("sjis B space")?;
+    let sjis_a = KeySpace::from_config("sjis", 10, 8).ok_or("sjis A space")?;
+
+    let gb62 = bench_space(gpu, SchemeKind::B, &alnum_b, 1 << 28, 2)?;
+    let gbsj = bench_space(gpu, SchemeKind::B, &sjis_b, 1 << 28, 2)?;
+    let ga62 = bench_space(gpu, SchemeKind::A, &alnum_a, 1 << 26, 2)?;
+    let gasj = bench_space(gpu, SchemeKind::A, &sjis_a, 1 << 26, 2)?;
+    println!("SJIS_BENCH GPU_B_62 {:.1} M/s", gb62 / 1e6);
+    println!("SJIS_BENCH GPU_B_SJIS {:.1} M/s", gbsj / 1e6);
+    println!("SJIS_BENCH GPU_A_62 {:.1} M/s", ga62 / 1e6);
+    println!("SJIS_BENCH GPU_A_SJIS {:.1} M/s", gasj / 1e6);
+
+    let cpu = trip_gpu::cpu_engine::CpuEngine::new(16);
+    let cb62 = bench_space(&cpu, SchemeKind::B, &alnum_b, 1 << 22, 3)?;
+    let cbsj = bench_space(&cpu, SchemeKind::B, &sjis_b, 1 << 22, 3)?;
+    let ca62 = bench_space(&cpu, SchemeKind::A, &alnum_a, 1 << 25, 1)?;
+    let casj = bench_space(&cpu, SchemeKind::A, &sjis_a, 1 << 25, 1)?;
+    println!("SJIS_BENCH CPU_B_62 {:.2} M/s", cb62 / 1e6);
+    println!("SJIS_BENCH CPU_B_SJIS {:.2} M/s", cbsj / 1e6);
+    println!("SJIS_BENCH CPU_A_62 {:.2} M/s", ca62 / 1e6);
+    println!("SJIS_BENCH CPU_A_SJIS {:.2} M/s", casj / 1e6);
+    Ok(())
+}
+
 fn main() -> GpuResult<()> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "all".to_string());
     // Modes that must be able to run WITHOUT an OpenCL device are
@@ -581,6 +646,16 @@ fn main() -> GpuResult<()> {
     // touch OpenCL.
     if mode == "search" {
         return session::run_cli_dispatch();
+    }
+    if mode == "test-sjis-cpu" {
+        let threads = std::env::args()
+            .nth(2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(trip_gpu::cpu_engine::default_threads);
+        println!("SJIS_CPU_TEST threads={}", threads);
+        let engine = trip_gpu::cpu_engine::CpuEngine::new(threads);
+        session::test_sjis_bruteforce(&engine)?;
+        return session::test_session_sjis_cpu(threads);
     }
     if mode == "test-session-cpu" {
         let threads = std::env::args()
@@ -600,6 +675,9 @@ fn main() -> GpuResult<()> {
     if mode == "test-des-simd" {
         return trip_gpu::cpu_engine::test_des_simd();
     }
+    if mode == "test-sha1-simd" {
+        return trip_gpu::cpu_engine::test_sha1_simd();
+    }
     if mode == "profile-a" {
         return trip_gpu::cpu_engine::profile_a();
     }
@@ -615,6 +693,13 @@ fn main() -> GpuResult<()> {
     if mode == "test-session" {
         let out = std::env::args().nth(2).map(PathBuf::from);
         return session::test_session(&gpu, out);
+    }
+    if mode == "test-sjis-gpu" {
+        session::test_sjis_bruteforce(&gpu)?;
+        return session::test_session_sjis(&gpu);
+    }
+    if mode == "sjis-bench" {
+        return sjis_bench(&gpu);
     }
     if mode == "verify" || mode == "all" {
         verify(&gpu)?;

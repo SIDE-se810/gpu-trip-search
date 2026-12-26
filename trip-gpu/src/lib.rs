@@ -12,6 +12,7 @@ pub mod session;
 
 use ocl::{flags, Buffer, Context, Device, Kernel, Platform, Program, Queue};
 use std::time::{Duration, Instant};
+use trip_core::keyspace::{KeySpace, Segment, SjisSpace};
 
 pub const KEY_LEN: usize = 12;
 pub const KEY_LEN_A: usize = 8;
@@ -56,6 +57,99 @@ pub struct Gpu {
     queue: Queue,
     program: Program,
     program_a: Program,
+    /// Phase 13b: cached SJIS launch buffers. Rebuilding them
+    /// per segment launch costs ~12 MB of device allocation
+    /// (the hit buffers) plus a ~14 KB table upload; under the
+    /// Phase 13 shape-major order a 2^28 chunk was a single
+    /// launch, but the interleaved order splits it into up to
+    /// ~233 segment launches, which made that overhead worth
+    /// ~20% of GPU SJIS throughput. The buffers depend only on
+    /// the key space (tables + per-shape parameters) and on the
+    /// pattern set, so they are cached under content
+    /// fingerprints. Host-side plumbing only — the OpenCL
+    /// kernels are unchanged.
+    sjis_cache: std::sync::Mutex<SjisLaunchCache>,
+}
+
+/// Per-space / per-pattern-set device buffers for the SJIS
+/// kernels, keyed by content fingerprint (see
+/// [`sjis_space_fingerprint`] / [`flat_fingerprint`]).
+/// Built kernel objects are cached too: creating one per
+/// segment launch (clCreateKernel + 17 argument sets) turned
+/// out to cost ~0.17 ms — the dominant share of the interleave
+/// overhead — so a kernel is built once per (scheme, shape,
+/// work-group variant) with its buffer arguments bound, and a
+/// launch only re-sets the two scalar arguments (local start
+/// and counter base) and the global work size. The kernel
+/// cache is dropped whenever a fingerprint changes, since the
+/// kernels reference the cached buffers.
+#[derive(Default)]
+struct SjisLaunchCache {
+    space_fp: u64,
+    tables_buf: Option<std::sync::Arc<Buffer<u8>>>,
+    shape_bufs: std::collections::HashMap<usize, std::sync::Arc<SjisShapeBufs>>,
+    flat_fp: u64,
+    hit_bufs: Option<std::sync::Arc<SjisHitBufs>>,
+    kernels: std::collections::HashMap<(bool, usize, bool), Kernel>,
+}
+
+type SjisHitBufs = (
+    Buffer<u64>,
+    Buffer<u32>,
+    Buffer<u32>,
+    Buffer<u32>,
+    Buffer<u32>,
+    Buffer<u64>,
+);
+type SjisShapeBufs = (Buffer<u32>, Buffer<u8>, Buffer<u8>, Buffer<u32>, u32);
+
+fn fnv1a(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+/// Fingerprint of everything the SJIS device buffers are
+/// built from (tables + shape parameters), so a cached buffer
+/// set is never reused for a different space.
+fn sjis_space_fingerprint(space: &SjisSpace) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    fnv1a(&mut h, &space.byte_len.to_le_bytes());
+    fnv1a(&mut h, &[space.lone_lead as u8]);
+    let t = &space.tables;
+    fnv1a(&mut h, &(t.singles_first.len() as u64).to_le_bytes());
+    fnv1a(&mut h, &t.singles_first);
+    fnv1a(&mut h, &t.singles);
+    for p in &t.pairs {
+        fnv1a(&mut h, p);
+    }
+    fnv1a(&mut h, &t.leads);
+    for s in &space.shapes {
+        fnv1a(&mut h, &s.widths);
+        for r in &s.radices {
+            fnv1a(&mut h, &r.to_le_bytes());
+        }
+    }
+    h
+}
+
+/// Fingerprint of the pattern-set buffers (anchors / plens /
+/// masks).
+fn flat_fingerprint(flat: &FlatPatterns) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    fnv1a(&mut h, &(flat.count as u64).to_le_bytes());
+    fnv1a(&mut h, &(flat.trip_len as u64).to_le_bytes());
+    for a in &flat.anchors {
+        fnv1a(&mut h, &a.to_le_bytes());
+    }
+    for p in &flat.plens {
+        fnv1a(&mut h, &p.to_le_bytes());
+    }
+    for m in &flat.masks {
+        fnv1a(&mut h, &m.to_le_bytes());
+    }
+    h
 }
 
 /// The session-engine backend view of the OpenCL host (Phase 6):
@@ -68,23 +162,50 @@ impl session::ChunkBackend for Gpu {
         &self,
         start: u64,
         n: usize,
-        key_len: u32,
+        space: &KeySpace,
         flat: &FlatPatterns,
         _compiled: &[trip_core::pattern::CompiledPattern],
     ) -> Result<(Vec<(u64, u32)>, u32, std::time::Duration), Box<dyn std::error::Error>> {
-        let local = if n % 256 == 0 { Some(256) } else { None };
-        Ok(self.search_b_multi(start, n, key_len, flat, local)?)
+        match space {
+            KeySpace::Alnum62 { key_len } => {
+                let local = if n % 256 == 0 { Some(256) } else { None };
+                Ok(self.search_b_multi(start, n, *key_len as u32, flat, local)?)
+            }
+            // Phase 13: one kernel launch per shape segment —
+            // each launch is a uniform mixed-radix batch (the
+            // shape model's whole point). Phase 13b: the
+            // segment launches of one call are enqueued
+            // back-to-back and read back once (see
+            // sjis_launch_batch).
+            KeySpace::Sjis(sp) => Ok(self.sjis_launch_batch(
+                false,
+                sp,
+                &sp.segments(start, n as u64),
+                flat,
+            )?),
+        }
     }
 
     fn search_a_multi(
         &self,
         start: u64,
         n: usize,
+        space: &KeySpace,
         flat: &FlatPatterns,
         _compiled: &[trip_core::pattern::CompiledPattern],
     ) -> Result<(Vec<(u64, u32)>, u32, std::time::Duration), Box<dyn std::error::Error>> {
-        let local = if n % 64 == 0 { Some(64) } else { None };
-        Ok(self.search_a_fast_multi(start, n, flat, local)?)
+        match space {
+            KeySpace::Alnum62 { .. } => {
+                let local = if n % 64 == 0 { Some(64) } else { None };
+                Ok(self.search_a_fast_multi(start, n, flat, local)?)
+            }
+            KeySpace::Sjis(sp) => Ok(self.sjis_launch_batch(
+                true,
+                sp,
+                &sp.segments(start, n as u64),
+                flat,
+            )?),
+        }
     }
 }
 
@@ -161,6 +282,7 @@ impl Gpu {
                 queue,
                 program,
                 program_a,
+                sjis_cache: std::sync::Mutex::new(SjisLaunchCache::default()),
             },
             name,
         ))
@@ -622,5 +744,320 @@ impl Gpu {
                 .collect();
         }
         Ok((pairs, count[0], elapsed))
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 13: SJIS multi-pattern kernels. One launch covers ONE
+    // shape segment of an SjisSpace; the per-position parameter
+    // arrays describe the shape, and the byte table is the space's
+    // tables concatenated as singles_first ++ singles ++ pairs
+    // (flattened) ++ leads, matching the kernels' table_off
+    // convention.
+    // -----------------------------------------------------------------
+
+    /// The space's byte table (singles_first ++ singles ++
+    /// pairs ++ leads), shared by all shapes of the space.
+    fn sjis_tables_buffer(&self, space: &SjisSpace) -> GpuResult<Buffer<u8>> {
+        let t = &space.tables;
+        let mut tables: Vec<u8> = Vec::new();
+        tables.extend_from_slice(&t.singles_first);
+        tables.extend_from_slice(&t.singles);
+        for p in t.pairs.iter() {
+            tables.extend_from_slice(p);
+        }
+        tables.extend_from_slice(&t.leads);
+        let tables_buf: Buffer<u8> = Buffer::builder()
+            .queue(self.queue.clone())
+            .flags(flags::MEM_READ_ONLY)
+            .len(tables.len())
+            .copy_host_slice(&tables)
+            .build()?;
+        Ok(tables_buf)
+    }
+
+    /// One shape's parameter arrays (radix / width / byte
+    /// offset / table offset per position).
+    fn sjis_shape_param_buffers(
+        &self,
+        space: &SjisSpace,
+        shape_idx: usize,
+    ) -> GpuResult<SjisShapeBufs> {
+        let t = &space.tables;
+        let singles_off = t.singles_first.len() as u32;
+        let pairs_off = singles_off + t.singles.len() as u32;
+        let leads_off = pairs_off + (t.pairs.len() * 2) as u32;
+        let shape = &space.shapes[shape_idx];
+        let npos = shape.widths.len();
+        let mut radix = Vec::with_capacity(npos);
+        let mut width = Vec::with_capacity(npos);
+        let mut byte_off = Vec::with_capacity(npos);
+        let mut table_off = Vec::with_capacity(npos);
+        for (i, &w) in shape.widths.iter().enumerate() {
+            radix.push(shape.radices[i]);
+            width.push(w);
+            byte_off.push(shape.byte_offsets[i] as u8);
+            table_off.push(match w {
+                1 => {
+                    if i == 0 {
+                        0
+                    } else {
+                        singles_off
+                    }
+                }
+                2 => pairs_off,
+                _ => leads_off,
+            });
+        }
+        let radix_buf: Buffer<u32> = Buffer::builder()
+            .queue(self.queue.clone())
+            .flags(flags::MEM_READ_ONLY)
+            .len(radix.len())
+            .copy_host_slice(&radix)
+            .build()?;
+        let width_buf: Buffer<u8> = Buffer::builder()
+            .queue(self.queue.clone())
+            .flags(flags::MEM_READ_ONLY)
+            .len(width.len())
+            .copy_host_slice(&width)
+            .build()?;
+        let byte_off_buf: Buffer<u8> = Buffer::builder()
+            .queue(self.queue.clone())
+            .flags(flags::MEM_READ_ONLY)
+            .len(byte_off.len())
+            .copy_host_slice(&byte_off)
+            .build()?;
+        let table_off_buf: Buffer<u32> = Buffer::builder()
+            .queue(self.queue.clone())
+            .flags(flags::MEM_READ_ONLY)
+            .len(table_off.len())
+            .copy_host_slice(&table_off)
+            .build()?;
+        Ok((radix_buf, width_buf, byte_off_buf, table_off_buf, npos as u32))
+    }
+
+    fn sjis_hit_buffers(&self, flat: &FlatPatterns) -> GpuResult<SjisHitBufs> {
+        let hits_buf: Buffer<u64> = Buffer::builder()
+            .queue(self.queue.clone())
+            .flags(flags::MEM_WRITE_ONLY)
+            .len(HIT_CAPACITY as usize)
+            .build()?;
+        let pat_buf: Buffer<u32> = Buffer::builder()
+            .queue(self.queue.clone())
+            .flags(flags::MEM_WRITE_ONLY)
+            .len(HIT_CAPACITY as usize)
+            .build()?;
+        let count_buf: Buffer<u32> = Buffer::builder()
+            .queue(self.queue.clone())
+            .flags(flags::MEM_READ_WRITE)
+            .len(1)
+            .copy_host_slice(&[0u32])
+            .build()?;
+        let anchors_buf: Buffer<u32> = Buffer::builder()
+            .queue(self.queue.clone())
+            .flags(flags::MEM_READ_ONLY)
+            .len(flat.count)
+            .copy_host_slice(&flat.anchors)
+            .build()?;
+        let plens_buf: Buffer<u32> = Buffer::builder()
+            .queue(self.queue.clone())
+            .flags(flags::MEM_READ_ONLY)
+            .len(flat.count)
+            .copy_host_slice(&flat.plens)
+            .build()?;
+        let masks_buf: Buffer<u64> = Buffer::builder()
+            .queue(self.queue.clone())
+            .flags(flags::MEM_READ_ONLY)
+            .len(flat.masks.len())
+            .copy_host_slice(&flat.masks)
+            .build()?;
+        Ok((hits_buf, pat_buf, count_buf, anchors_buf, plens_buf, masks_buf))
+    }
+
+    fn sjis_read_pairs(
+        &self,
+        hits_buf: &Buffer<u64>,
+        pat_buf: &Buffer<u32>,
+        count_buf: &Buffer<u32>,
+    ) -> GpuResult<(Vec<(u64, u32)>, u32)> {
+        let mut count = vec![0u32; 1];
+        count_buf.read(&mut count).enq()?;
+        let stored = count[0].min(HIT_CAPACITY) as usize;
+        let mut pairs: Vec<(u64, u32)> = Vec::new();
+        if stored > 0 {
+            let mut hits = vec![0u64; HIT_CAPACITY as usize];
+            let mut pats = vec![0u32; HIT_CAPACITY as usize];
+            hits_buf.read(&mut hits).enq()?;
+            pat_buf.read(&mut pats).enq()?;
+            self.queue.finish()?;
+            pairs = hits.into_iter().zip(pats).take(stored).collect();
+        }
+        Ok((pairs, count[0]))
+    }
+
+    /// Batched SJIS segment launches (Phase 13; buffer/kernel
+    /// caching and launch pipelining added in Phase 13b — see
+    /// [`Gpu::sjis_cache`]). All segment kernels of one call
+    /// are enqueued back-to-back, sharing the cached hit
+    /// buffers (the kernels append through the atomic counter),
+    /// and read back once at the end. Phase 13 instead finished
+    /// the queue and read back after EVERY segment; that was
+    /// free under the shape-major order (one segment per call),
+    /// but the interleaved order splits a 2^28-key call into up
+    /// to ~233 segments and the synchronise-per-segment cost
+    /// measured ~0.17 ms each (~-20% GPU SJIS throughput even
+    /// after buffer and kernel-object caching). Hits carry
+    /// GLOBAL counters and stay grouped by segment (in-order
+    /// queue). Stored hits are capped at HIT_CAPACITY per call
+    /// with the raw match count kept exact — the same overflow
+    /// behaviour the 62-mode GPU path has always had per chunk
+    /// (the kernels count every match; only slots < capacity
+    /// are stored).
+    fn sjis_launch_batch(
+        &self,
+        scheme_a: bool,
+        space: &SjisSpace,
+        segs: &[Segment],
+        flat: &FlatPatterns,
+    ) -> GpuResult<(Vec<(u64, u32)>, u32, Duration)> {
+        let t0 = Instant::now();
+        if segs.is_empty() {
+            return Ok((Vec::new(), 0, t0.elapsed()));
+        }
+        let wg_unit: u64 = if scheme_a { 64 } else { 256 };
+        let mut cache = self.sjis_cache.lock().unwrap();
+        let fp = sjis_space_fingerprint(space);
+        if cache.space_fp != fp {
+            cache.tables_buf = Some(std::sync::Arc::new(self.sjis_tables_buffer(space)?));
+            cache.shape_bufs.clear();
+            cache.kernels.clear();
+            cache.space_fp = fp;
+        }
+        for seg in segs {
+            if !cache.shape_bufs.contains_key(&seg.shape) {
+                let bufs = self.sjis_shape_param_buffers(space, seg.shape)?;
+                cache.shape_bufs.insert(seg.shape, std::sync::Arc::new(bufs));
+            }
+        }
+        let ffp = flat_fingerprint(flat);
+        if cache.flat_fp != ffp {
+            cache.hit_bufs = Some(std::sync::Arc::new(self.sjis_hit_buffers(flat)?));
+            cache.kernels.clear();
+            cache.flat_fp = ffp;
+        }
+        // Clone the Arc handles so the kernel map below can be
+        // borrowed mutably while the buffers stay alive.
+        let tables_arc = cache.tables_buf.as_ref().unwrap().clone();
+        let hit_arc = cache.hit_bufs.as_ref().unwrap().clone();
+        let tables_buf: &Buffer<u8> = &tables_arc;
+        let (hits_buf, pat_buf, count_buf, anchors_buf, plens_buf, masks_buf) = &*hit_arc;
+        // Reset the shared hit counter once for the whole batch
+        // (the Phase 13 code got a fresh zeroed buffer per
+        // launch instead).
+        count_buf.write(&[0u32][..]).enq()?;
+        for seg in segs {
+            let n = seg.count as usize;
+            let local_size = if seg.count % wg_unit == 0 {
+                Some(wg_unit as usize)
+            } else {
+                None
+            };
+            let shape_arc = cache.shape_bufs.get(&seg.shape).unwrap().clone();
+            let (radix_buf, width_buf, byte_off_buf, table_off_buf, npos) = &*shape_arc;
+            let counter_base = seg.global_start - seg.local_start;
+            // Kernel object: built once per (scheme, shape,
+            // work-group variant) with every buffer argument
+            // bound; a launch re-sets only arguments 3/4 (the
+            // scalars) and the global work size.
+            let kkey = (scheme_a, seg.shape, local_size.is_some());
+            if !cache.kernels.contains_key(&kkey) {
+                let mut builder = Kernel::builder();
+                builder
+                    .program(if scheme_a { &self.program_a } else { &self.program })
+                    .name(if scheme_a {
+                        "search_a_multi_sjis"
+                    } else {
+                        "search_b_multi_sjis"
+                    })
+                    .queue(self.queue.clone())
+                    .global_work_size(n)
+                    .arg(hits_buf)
+                    .arg(pat_buf)
+                    .arg(count_buf)
+                    .arg(seg.local_start)
+                    .arg(counter_base)
+                    .arg(space.byte_len as u32)
+                    .arg(flat.count as u32)
+                    .arg(anchors_buf)
+                    .arg(plens_buf)
+                    .arg(masks_buf)
+                    .arg(HIT_CAPACITY)
+                    .arg(tables_buf)
+                    .arg(radix_buf)
+                    .arg(width_buf)
+                    .arg(byte_off_buf)
+                    .arg(table_off_buf)
+                    .arg(*npos);
+                if let Some(wg) = local_size {
+                    builder.local_work_size(wg);
+                }
+                let built = builder.build()?;
+                cache.kernels.insert(kkey, built);
+            }
+            let kernel = cache.kernels.get_mut(&kkey).unwrap();
+            kernel.set_arg(3, seg.local_start)?;
+            kernel.set_arg(4, counter_base)?;
+            kernel.set_default_global_work_size(ocl::SpatialDims::One(n));
+            // Enqueue only — no finish/readback per segment;
+            // the queue keeps the GPU fed across segments.
+            unsafe {
+                kernel.enq()?;
+            }
+        }
+        let (pairs, total) = self.sjis_read_pairs(hits_buf, pat_buf, count_buf)?;
+        Ok((pairs, total, t0.elapsed()))
+    }
+
+    /// Run search_b_multi_sjis over one shape segment (Phase 13).
+    /// Same return shape as [`Gpu::search_b_multi`]; hits carry
+    /// GLOBAL counters.
+    pub fn search_b_multi_sjis(
+        &self,
+        space: &SjisSpace,
+        seg: &Segment,
+        flat: &FlatPatterns,
+        local_size: Option<usize>,
+    ) -> GpuResult<(Vec<(u64, u32)>, u32, Duration)> {
+        if let Some(wg) = local_size {
+            if seg.count % wg as u64 != 0 {
+                return Err(format!(
+                    "search range {} is not a multiple of work-group size {}",
+                    seg.count, wg
+                )
+                .into());
+            }
+        }
+        self.sjis_launch_batch(false, space, std::slice::from_ref(seg), flat)
+    }
+
+    /// Run search_a_multi_sjis over one shape segment (Phase 13,
+    /// SP-table fast kernel). Same return shape as
+    /// [`Gpu::search_a_fast_multi`]; hits carry GLOBAL counters.
+    pub fn search_a_multi_sjis(
+        &self,
+        space: &SjisSpace,
+        seg: &Segment,
+        flat: &FlatPatterns,
+        local_size: Option<usize>,
+    ) -> GpuResult<(Vec<(u64, u32)>, u32, Duration)> {
+        if let Some(wg) = local_size {
+            if seg.count % wg as u64 != 0 {
+                return Err(format!(
+                    "search range {} is not a multiple of work-group size {}",
+                    seg.count, wg
+                )
+                .into());
+            }
+        }
+        self.sjis_launch_batch(true, space, std::slice::from_ref(seg), flat)
     }
 }
