@@ -22,11 +22,12 @@
 
 | 環境 | 方式B（SHA-1） | 方式A（DES crypt） |
 |---|---|---|
-| Radeon RX 7800 XT（OpenCL） | 約 1.99 G trips/s | 約 190 M trips/s |
-| Ryzen 7 5700X（CPU、AVX2、16スレッド） | 約 96 M trips/s | 約 38 M trips/s |
+| Radeon RX 7800 XT（OpenCL） | 約 1.94 G trips/s | 約 185 M trips/s |
+| Ryzen 7 5700X（CPU、AVX2、16スレッド） | 約 204 M trips/s | 約 41 M trips/s |
 | Core i5-4310U（CPU、AVX2） | 約 8.2 M trips/s | 約 4.6 M trips/s |
 | Cortex-A55 ×4（CPU、スカラ） | 約 3.2 M trips/s | 約 0.85 M trips/s |
 
+方式B の CPU 実装は AVX2 で 8 鍵を並列処理する SIMD SHA-1 を使う（`src/sha1_simd.rs`、非 AVX2 環境では SHA-NI 経路にフォールバック）。
 方式A の CPU 実装はビットスライス DES を核に、鍵プレーンの直接合成と salt の配線への畳み込みで転置コストを消去している（`src/des_search.rs`）。
 Cortex-A55 では NEON がスカラ実装に勝てないため、aarch64 の既定はスカラ経路。
 
@@ -74,7 +75,7 @@ CPU が必要**（最適化対象は Zen 3）。この指定は Windows/MSVC
 ## 使い方（CLI の要点）
 
 - 桁数で方式が決まる: 10桁 → 方式A、12桁 → 方式B
-- 鍵の文字種は英数字62種が既定（記号は未対応で、指定すると明示エラーになる）
+- 鍵の文字種は英数字62種が既定（記号は未対応で、指定すると明示エラーになる）。SJIS 列挙モードも選べ、1バイト文字と2バイト文字の組み合わせ（形状）を列挙する（方式Bは12バイト固定、方式Aは8バイトの接頭辞を列挙）
 - 探索結果はセッションディレクトリに `session.csv` / `status.txt` / `hits.csv` / `hits.txt` として保存され、同じ条件でのみ再開できる
 
 ## ライセンス
