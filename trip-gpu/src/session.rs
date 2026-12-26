@@ -464,7 +464,7 @@ impl Session {
             Some(s) => s,
             None => {
                 return err(format!(
-                    "charset '{}' is not supported (expected 'alnum62' or 'sjis')",
+                    "charset '{}' is not supported (expected 'alnum62', 'sjis' or 'symbols')",
                     cfg.charset_name
                 ))
             }
@@ -840,6 +840,10 @@ impl Session {
                 sp.total,
                 SJIS_ORDER_NAME
             ),
+            KeySpace::Symbols(sp) => format!(
+                "key_mode: symbols\nkey_bytes: {}\nspace_total: {}\n",
+                sp.byte_len, sp.total
+            ),
         };
         let text = format!(
             "GPU trip search session\n\
@@ -1083,7 +1087,7 @@ fn validate_config(cfg: &SearchConfig) -> Result<(), BoxErr> {
         Some(s) => s,
         None => {
             return err(format!(
-                "charset '{}' is not supported (expected 'alnum62' or 'sjis')",
+                "charset '{}' is not supported (expected 'alnum62', 'sjis' or 'symbols')",
                 cfg.charset_name
             ))
         }
@@ -1112,6 +1116,23 @@ fn validate_config(cfg: &SearchConfig) -> Result<(), BoxErr> {
                      byte length is fixed by the scheme), got {}",
                     sp.byte_len,
                     scheme.csv_name(),
+                    cfg.key_len
+                ));
+            }
+        }
+        (KeySpace::Symbols(_), SchemeKind::A) => {
+            if cfg.key_len != 8 {
+                return err(format!(
+                    "symbols mode: scheme A key length must be 8 (longer keys are \
+                     truncated by DES crypt), got {}",
+                    cfg.key_len
+                ));
+            }
+        }
+        (KeySpace::Symbols(_), SchemeKind::B) => {
+            if cfg.key_len < 12 {
+                return err(format!(
+                    "symbols mode: scheme B key length must be >= 12, got {}",
                     cfg.key_len
                 ));
             }
@@ -1265,6 +1286,7 @@ struct CliArgs {
     chunk_size: u64,
     key_len: Option<usize>,
     charset: Option<String>,
+    symbols: bool,
     board: Option<String>,
     stop_after_chunks: Option<u64>,
     engine: Option<String>,
@@ -1289,6 +1311,7 @@ fn parse_cli(args: &[String]) -> Result<CliArgs, BoxErr> {
         chunk_size: 0,
         key_len: None,
         charset: None,
+        symbols: false,
         board: None,
         stop_after_chunks: None,
         engine: None,
@@ -1320,13 +1343,7 @@ fn parse_cli(args: &[String]) -> Result<CliArgs, BoxErr> {
             }
             "--charset" => out.charset = Some(value(&mut i)?),
             "--board" => out.board = Some(value(&mut i)?),
-            "--symbols" => {
-                return err(
-                    "the symbols charset is not supported in Phase 4a: the kernels \
-                     implement the alphanumeric-62 charset only. The flag is rejected \
-                     explicitly rather than silently ignored.",
-                )
-            }
+            "--symbols" => out.symbols = true,
             "--stop-after-chunks" => {
                 out.stop_after_chunks = Some(parse_u64(flag, &value(&mut i)?)?)
             }
@@ -1425,6 +1442,18 @@ fn run_cli_with(
             return err(format!("board '{}' is not supported (only 5ch)", b));
         }
     }
+    // --symbols selects the symbols charset (Phase 16); it may
+    // accompany --charset symbols but not another charset name.
+    let cli_charset: Option<String> = if cli.symbols {
+        match &cli.charset {
+            Some(c) if c != "symbols" => {
+                return err(format!("--symbols conflicts with --charset '{}'", c))
+            }
+            _ => Some("symbols".to_string()),
+        }
+    } else {
+        cli.charset.clone()
+    };
     // Ctrl-C: finish the current chunk, checkpoint, exit cleanly.
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     {
@@ -1457,7 +1486,7 @@ fn run_cli_with(
                 Some(pats)
             },
             cli.key_len,
-            cli.charset.clone(),
+            cli_charset.clone(),
             chunk_size,
             cli.stop_after_chunks,
             Some(kind),
@@ -1496,7 +1525,7 @@ fn run_cli_with(
     let cfg = SearchConfig {
         digits,
         patterns,
-        charset_name: cli.charset.clone().unwrap_or_else(|| CHARSET_NAME.to_string()),
+        charset_name: cli_charset.clone().unwrap_or_else(|| CHARSET_NAME.to_string()),
         key_len,
         start: cli.start,
         end,
@@ -2366,6 +2395,286 @@ pub fn test_sjis_bruteforce(backend: &dyn ChunkBackend) -> GpuResult<()> {
         }
         println!(
             "SJIS_BRUTEFORCE_OK digits={} total={} hits={}",
+            digits,
+            total,
+            expected.len()
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Phase 16 self-test: symbol-mode sessions. Mirrors the SJIS
+// suite: (1) symbol-mode resume equivalence over B ^SHU
+// [0, 2M) and A ^SHU [0, 1M) (one-shot == stop-after-2 +
+// resume, same hits.csv bytes, next counter and total trials);
+// (2) the point-search oracles for both schemes (keys, trips
+// and counters computed independently of this codebase —
+// Python model + perl/passlib and hashlib/Digest::SHA routes,
+// see hidden_files/phase16-vector-gen.py); (3) charset
+// mismatch refusals on resume; (4) status.txt carries the
+// symbols key-space record.
+// ---------------------------------------------------------------------
+
+pub fn test_session_symbols(gpu: &crate::Gpu) -> GpuResult<()> {
+    test_session_symbols_impl(gpu, EngineKind::Gpu)
+}
+
+pub fn test_session_symbols_cpu(threads: usize) -> GpuResult<()> {
+    let engine = crate::cpu_engine::CpuEngine::new(threads.max(1));
+    test_session_symbols_impl(&engine, EngineKind::Cpu)
+}
+
+fn symbols_cfg(
+    digits: u32,
+    patterns: &[&str],
+    end: u64,
+    kind: EngineKind,
+) -> SearchConfig {
+    SearchConfig {
+        digits,
+        patterns: patterns.iter().map(|s| s.to_string()).collect(),
+        charset_name: "symbols".to_string(),
+        key_len: if digits == 10 { 8 } else { 12 },
+        start: 0,
+        end,
+        chunk_size: 262_144,
+        stop_after_chunks: None,
+        engine: kind,
+        cpu_threads: if kind == EngineKind::Cpu {
+            Some(crate::cpu_engine::default_threads())
+        } else {
+            None
+        },
+    }
+}
+
+fn test_session_symbols_impl(backend: &dyn ChunkBackend, kind: EngineKind) -> GpuResult<()> {
+    let root = std::env::temp_dir().join(format!(
+        "trip-gpu-symbols-test-{}-{}",
+        std::process::id(),
+        kind.as_str()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root)?;
+    let stop = AtomicBool::new(false);
+    let result = (|| -> GpuResult<()> {
+        for (digits, pattern, end) in
+            [(12u32, "^SHU", 2_000_000u64), (10, "^SHU", 1_000_000)]
+        {
+            let full_dir = root.join(format!("sym{}-full", digits));
+            let part_dir = root.join(format!("sym{}-part", digits));
+            let mut cfg = symbols_cfg(digits, &[pattern], end, kind);
+            let mut s = Session::create(&full_dir, &cfg)?;
+            s.run(backend, &stop)?;
+            let full_rows = read_hit_rows(&full_dir);
+            let full_next = s.next_counter();
+            let full_trials = s.total_trials();
+            if full_next != end {
+                return err(format!(
+                    "symbols digits {}: one-shot run stopped at {} (expected {})",
+                    digits, full_next, end
+                ));
+            }
+            cfg.stop_after_chunks = Some(2);
+            let mut s = Session::create(&part_dir, &cfg)?;
+            let state = s.run(backend, &stop)?;
+            if state != RunEnd::Interrupted {
+                return err(format!(
+                    "symbols digits {}: partial run ended {:?}, expected Interrupted",
+                    digits, state
+                ));
+            }
+            let mid_status = fs::read_to_string(part_dir.join("status.txt"))?;
+            if !mid_status.contains("key_mode: symbols") {
+                return err(format!(
+                    "symbols digits {}: status.txt lacks the symbols key-space record",
+                    digits
+                ));
+            }
+            let mut s = Session::resume(
+                &part_dir,
+                None,
+                None,
+                None,
+                None,
+                cfg.chunk_size,
+                None,
+                Some(kind),
+                cfg.cpu_threads,
+            )?;
+            s.run(backend, &stop)?;
+            let part_rows = read_hit_rows(&part_dir);
+            if part_rows != full_rows {
+                return err(format!(
+                    "symbols digits {}: resume hit rows differ from the one-shot run",
+                    digits
+                ));
+            }
+            if s.next_counter() != full_next || s.total_trials() != full_trials {
+                return err(format!(
+                    "symbols digits {}: resume counters differ (next {} vs {}, trials {} vs {})",
+                    digits,
+                    s.next_counter(),
+                    full_next,
+                    s.total_trials(),
+                    full_trials
+                ));
+            }
+            println!(
+                "SYMBOLS_RESUME_EQUIV_OK digits={} hits={}",
+                digits,
+                full_rows.len()
+            );
+
+            // Charset mismatch on resume is refused.
+            for wrong in ["alnum62", "sjis"] {
+                match Session::resume(
+                    &part_dir,
+                    None,
+                    None,
+                    None,
+                    Some(wrong.to_string()),
+                    cfg.chunk_size,
+                    None,
+                    Some(kind),
+                    cfg.cpu_threads,
+                ) {
+                    Ok(_) => {
+                        return err(format!(
+                            "resume of a symbols session with charset {} was NOT refused",
+                            wrong
+                        ))
+                    }
+                    Err(_) => {}
+                }
+            }
+            println!("SYMBOLS_RESUME_REFUSAL_OK digits={}", digits);
+        }
+
+        // Point-search oracles (independent counters/trips).
+        for (digits, key, trip, counter) in [
+            (
+                12u32,
+                &b"000!cdefghij"[..],
+                "lU5qYKBxWkUA",
+                349_252_699_294_308_138u64,
+            ),
+            (10, &b"a!bcdefg"[..], "BRmEyvjVOU", 2_206_496_804_575_107),
+        ] {
+            let space = KeySpace::from_config("symbols", digits, key.len())
+                .ok_or("symbols space")?;
+            match space.key_to_counter(key) {
+                Some(c) if c == counter => {}
+                other => {
+                    return err(format!(
+                        "symbols oracle digits {}: key_to_counter({:?}) = {:?}, expected {}",
+                        digits, key, other, counter
+                    ))
+                }
+            }
+            let dir = root.join(format!("sym{}-oracle", digits));
+            let pat = format!("^{}$", trip);
+            let mut cfg = symbols_cfg(digits, &[pat.as_str()], counter + 1, kind);
+            cfg.start = counter;
+            let mut s = Session::create(&dir, &cfg)?;
+            s.run(backend, &stop)?;
+            let csv = fs::read_to_string(dir.join("hits.csv"))?;
+            let want_key = String::from_utf8_lossy(key).into_owned();
+            let rows: Vec<&str> = csv.lines().skip(1).collect();
+            if rows.len() != 1 || !rows[0].contains(&want_key) || !rows[0].contains(trip) {
+                return err(format!(
+                    "symbols oracle digits {}: expected exactly the {} hit row, got {} rows: {}",
+                    digits,
+                    want_key,
+                    rows.len(),
+                    rows.join(" | ")
+                ));
+            }
+            println!(
+                "SYMBOLS_ORACLE_OK digits={} key={} counter={}",
+                digits, want_key, counter
+            );
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&root);
+    result
+}
+
+/// Phase 16 gate: brute-force equality of the backend's
+/// symbol-mode hit set against a direct per-counter walk over
+/// a prefix of the PRODUCTION symbol spaces (the flat shape is
+/// exercised end to end: mixed-radix mapping, odometer, engine
+/// segments and the GPU tables). The range starts at counter 0,
+/// whose keys begin with '0' — inside the scheme B reachable
+/// prefix and clear of the position-0 '#'/'$' exclusion.
+pub fn test_symbols_bruteforce(backend: &dyn ChunkBackend) -> GpuResult<()> {
+    use trip_core::pattern::Pattern;
+
+    for (digits, total, srcs) in [
+        (12u32, 262_144u64, ["^A", "9$"]),
+        (10, 131_072, ["^A", "w$"]),
+    ] {
+        let key_len = if digits == 10 { 8 } else { 12 };
+        let ks = KeySpace::from_config("symbols", digits, key_len).ok_or("symbols space")?;
+        let scheme = if digits == 10 {
+            SchemeKind::A
+        } else {
+            SchemeKind::B
+        };
+        let compiled: Vec<CompiledPattern> = srcs
+            .iter()
+            .map(|s| {
+                Pattern::parse(s)
+                    .and_then(|p| p.compile(scheme))
+                    .map_err(|e| format!("pattern {}: {}", s, e))
+            })
+            .collect::<Result<_, _>>()?;
+        let flat = FlatPatterns::from_compiled(&compiled);
+        let mut expected: Vec<(u64, u32)> = Vec::new();
+        for c in 0..total {
+            let key = ks.key_at(c).expect("counter in range");
+            let trip = match (scheme, generate(&key)) {
+                (SchemeKind::A, Trip::SchemeA(t)) => t,
+                (SchemeKind::B, Trip::SchemeB(t)) => t,
+                (_, other) => {
+                    return err(format!(
+                        "symbol key {:?} classified as {:?}, expected scheme {:?}",
+                        key, other, scheme
+                    ))
+                }
+            };
+            for (pi, pat) in compiled.iter().enumerate() {
+                if pat.matches(trip.as_bytes()) {
+                    expected.push((c, pi as u32));
+                }
+            }
+        }
+        let (mut got, reported, _dur) = match scheme {
+            SchemeKind::B => backend.search_b_multi(0, total as usize, &ks, &flat, &compiled)?,
+            SchemeKind::A => backend.search_a_multi(0, total as usize, &ks, &flat, &compiled)?,
+        };
+        if reported as usize != got.len() {
+            return err(format!(
+                "symbols brute force (digits {}): backend reported {} hits, returned {}",
+                digits,
+                reported,
+                got.len()
+            ));
+        }
+        got.sort_unstable();
+        expected.sort_unstable();
+        if got != expected {
+            return err(format!(
+                "symbols brute force (digits {}) mismatch: backend {} hits, brute force {} hits",
+                digits,
+                got.len(),
+                expected.len()
+            ));
+        }
+        println!(
+            "SYMBOLS_BRUTEFORCE_OK digits={} total={} hits={}",
             digits,
             total,
             expected.len()

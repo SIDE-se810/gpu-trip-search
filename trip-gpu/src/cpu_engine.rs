@@ -497,6 +497,41 @@ fn trip_b_bytes(key: &[u8]) -> [u8; 12] {
     trip_from_digest(&Sha1::digest(key))
 }
 
+/// The 12 trip chars from the SHA-1 state words directly
+/// (Phase 17): the trip depends only on the digest's first 9
+/// bytes, which are h0 (4 bytes), h1 (4 bytes) and the top
+/// byte of h2. Equal to [`trip_from_digest`] of the assembled
+/// digest by construction — the first 9 bytes are identical —
+/// and the agreement is pinned by the Phase 17 harness
+/// (`test-sha1-simd` checks the fused batch against
+/// [`trip_b_bytes`] on >= 1M keys).
+fn trip_from_words(h0: u32, h1: u32, h2: u32) -> [u8; 12] {
+    let mut d = [0u8; 9];
+    d[0..4].copy_from_slice(&h0.to_be_bytes());
+    d[4..8].copy_from_slice(&h1.to_be_bytes());
+    d[8] = (h2 >> 24) as u8;
+    trip_from_digest(&d)
+}
+
+/// Trips of 8 twelve-byte keys via the Phase 17 fused path:
+/// the caller supplies the keys as big-endian message words
+/// (synthesised from its odometers), the multi-buffer core
+/// runs on the words, and trips are extracted from the state
+/// words — no key bytes, padded block or digest byte array is
+/// ever materialised. `None` exactly when the SIMD path is
+/// unusable; the caller then falls back per key.
+fn trip_b_batch8_words12(w0: &[u32; 8], w1: &[u32; 8], w2: &[u32; 8]) -> Option<[[u8; 12]; 8]> {
+    let h = trip_core::sha1_simd::sha1_state_8_words12(w0, w1, w2)?;
+    let c0 = h[0].to_array();
+    let c1 = h[1].to_array();
+    let c2 = h[2].to_array();
+    let mut out = [[0u8; 12]; 8];
+    for l in 0..8 {
+        out[l] = trip_from_words(c0[l], c1[l], c2[l]);
+    }
+    Some(out)
+}
+
 /// Trips of 8 keys via the multi-buffer SIMD SHA-1
 /// ([`trip_core::sha1_simd`], Phase 14). `None` when the SIMD
 /// path is unusable here or a key exceeds its 55-byte
@@ -587,11 +622,51 @@ fn search_b_range(
     // multi-buffer scope (55 bytes) always take the per-key
     // path, as does the whole range in Shani mode.
     let batched = mode == BMode::Simd && key_len <= 55;
+    // Phase 17 fused path: 12-byte keys (every production
+    // scheme B space) skip key materialisation entirely — the
+    // odometer hands over message words, the core consumes
+    // them, trips come out of the state words.
+    let fused12 = mode == BMode::Simd && key_len == 12;
     let mut keybuf = [[0u8; 55]; 8];
     let mut done = 0usize;
     while done < n {
         let batch = (n - done).min(8);
-        if batched {
+        if fused12 {
+            let (mut w0, mut w1, mut w2) = ([0u32; 8], [0u32; 8], [0u32; 8]);
+            for l in 0..8 {
+                if l < batch {
+                    let (a, b, c) = odo.words12().expect("12-digit odometer");
+                    w0[l] = a;
+                    w1[l] = b;
+                    w2[l] = c;
+                    odo.increment();
+                } else {
+                    w0[l] = w0[batch - 1];
+                    w1[l] = w1[batch - 1];
+                    w2[l] = w2[batch - 1];
+                }
+            }
+            match trip_b_batch8_words12(&w0, &w1, &w2) {
+                Some(trips) => {
+                    for l in 0..batch {
+                        match_trip(&mut hits, start + (done + l) as u64, &trips[l], compiled);
+                    }
+                }
+                None => {
+                    // SIMD declined (forced Simd mode on a
+                    // non-AVX2 machine): rebuild the keys from
+                    // their words and redo the batch per key.
+                    for l in 0..batch {
+                        let mut kb = [0u8; 12];
+                        kb[0..4].copy_from_slice(&w0[l].to_be_bytes());
+                        kb[4..8].copy_from_slice(&w1[l].to_be_bytes());
+                        kb[8..12].copy_from_slice(&w2[l].to_be_bytes());
+                        let trip = trip_b_bytes(&kb);
+                        match_trip(&mut hits, start + (done + l) as u64, &trip, compiled);
+                    }
+                }
+            }
+        } else if batched {
             for l in 0..8 {
                 if l < batch {
                     keybuf[l][..key_len].copy_from_slice(odo.key());
@@ -810,11 +885,56 @@ fn search_b_range_sjis(
     let mut odo = ShapeOdometer::new(space, item.shape, item.local_start);
     let key_len = space.byte_len;
     let batched = mode == BMode::Simd && key_len <= 55;
+    // Phase 17 fused path, as in [`search_b_range`]: every
+    // production scheme B shape space is 12 bytes.
+    let fused12 = mode == BMode::Simd && key_len == 12;
     let mut keybuf = [[0u8; 55]; 8];
     let mut done = 0usize;
     while done < item.count {
         let batch = (item.count - done).min(8);
-        if batched {
+        if fused12 {
+            let (mut w0, mut w1, mut w2) = ([0u32; 8], [0u32; 8], [0u32; 8]);
+            for l in 0..8 {
+                if l < batch {
+                    let (a, b, c) = odo.words12().expect("12-byte shape odometer");
+                    w0[l] = a;
+                    w1[l] = b;
+                    w2[l] = c;
+                    odo.advance();
+                } else {
+                    w0[l] = w0[batch - 1];
+                    w1[l] = w1[batch - 1];
+                    w2[l] = w2[batch - 1];
+                }
+            }
+            match trip_b_batch8_words12(&w0, &w1, &w2) {
+                Some(trips) => {
+                    for l in 0..batch {
+                        match_trip(
+                            &mut hits,
+                            item.global_base + (done + l) as u64,
+                            &trips[l],
+                            compiled,
+                        );
+                    }
+                }
+                None => {
+                    for l in 0..batch {
+                        let mut kb = [0u8; 12];
+                        kb[0..4].copy_from_slice(&w0[l].to_be_bytes());
+                        kb[4..8].copy_from_slice(&w1[l].to_be_bytes());
+                        kb[8..12].copy_from_slice(&w2[l].to_be_bytes());
+                        let trip = trip_b_bytes(&kb);
+                        match_trip(
+                            &mut hits,
+                            item.global_base + (done + l) as u64,
+                            &trip,
+                            compiled,
+                        );
+                    }
+                }
+            }
+        } else if batched {
             for l in 0..8 {
                 if l < batch {
                     keybuf[l][..key_len].copy_from_slice(odo.key());
@@ -990,7 +1110,7 @@ impl ChunkBackend for CpuEngine {
                     search_b_range(start + off, count, *key_len, compiled, b_mode)
                 })
             }
-            KeySpace::Sjis(sp) => {
+            KeySpace::Sjis(sp) | KeySpace::Symbols(sp) => {
                 let items = sjis_items(sp, start, n as u64, self.threads);
                 parallel_items(items, self.threads, self.affinity.as_deref(), |item| {
                     search_b_range_sjis(sp, item, compiled, b_mode)
@@ -1030,7 +1150,7 @@ impl ChunkBackend for CpuEngine {
                     search_a_range(start + off, count, compiled, mode, fused, prefilter.as_ref())
                 },
             ),
-            KeySpace::Sjis(sp) => {
+            KeySpace::Sjis(sp) | KeySpace::Symbols(sp) => {
                 let items = sjis_items(sp, start, n as u64, self.threads);
                 let pf = prefilter.as_ref();
                 parallel_items(items, self.threads, self.affinity.as_deref(), move |item| {
@@ -1368,6 +1488,196 @@ pub fn profile_a() -> Result<(), BoxErr> {
     Ok(())
 }
 
+/// `profile-b` mode (Phase 17): stage-by-stage timing of the
+/// scheme B CPU pipeline, single-threaded — the profile that
+/// precedes any engine fusion, mirroring [`profile_a`]. All
+/// stages in ns/candidate, pattern `^SHUN`:
+///
+/// - `fill`: odometer walk + 8-lane key buffer fill, exactly as
+///   the search loops do it.
+/// - `hash`: `sha1_multi_8` over pre-filled buffers (the
+///   isolated multi-buffer core).
+/// - `extract`: `trip_from_digest` over precomputed digests.
+/// - `match`: pattern matching over precomputed trips.
+/// - `pipeline`: the search batch loop composed in-process
+///   (fill + hash + extract + match, no thread layer).
+/// - `engine1t`: the real single-thread engine rate through
+///   `search_b_multi`.
+///
+/// Lines cover the 62-mode space and the SJIS space (shape 0 =
+/// all 1-byte tokens; the all-pairs shape separately), plus a
+/// 1T engine line for the symbol space.
+pub fn profile_b() -> Result<(), BoxErr> {
+    use std::hint::black_box;
+
+    let pat_b = compile_all(&["^SHUN".to_string()], SchemeKind::B)
+        .map_err(|e| format!("pattern error: {}", e))?;
+    let flat_b = FlatPatterns::from_compiled(&pat_b);
+
+    fn time_stage<F: FnMut()>(lanes: usize, batches: usize, mut f: F) -> f64 {
+        for _ in 0..3 {
+            f();
+        }
+        let t0 = Instant::now();
+        for _ in 0..batches {
+            f();
+        }
+        t0.elapsed().as_nanos() as f64 / (lanes * batches) as f64
+    }
+
+    // Pre-filled key material: 64 batches of 8 keys from the
+    // 62-mode odometer, cycled so the hash stage does not
+    // measure a single hot buffer.
+    let mut bufs: Vec<[[u8; 12]; 8]> = Vec::new();
+    {
+        let mut odo = KeyOdometer::new(CHARSET, 12);
+        odo.seek(987_654_321);
+        for _ in 0..64 {
+            let mut b = [[0u8; 12]; 8];
+            for l in 0..8 {
+                b[l].copy_from_slice(odo.key());
+                odo.increment();
+            }
+            bufs.push(b);
+        }
+    }
+    let simd_ok = trip_core::sha1_simd::sha1_simd_usable();
+    let hash = if simd_ok {
+        let mut idx = 0usize;
+        time_stage(8, 100_000, || {
+            let b = &bufs[idx % bufs.len()];
+            idx += 1;
+            let refs: [&[u8]; 8] = std::array::from_fn(|l| &b[l][..]);
+            black_box(trip_core::sha1_simd::sha1_multi_8(&refs));
+        })
+    } else {
+        f64::NAN
+    };
+    // Digests + trips of the first 64 keys, for extract/match.
+    let mut digests: Vec<[u8; 20]> = Vec::new();
+    for b in bufs.iter().take(8) {
+        for l in 0..8 {
+            digests.push(Sha1::digest(&b[l]).into());
+        }
+    }
+    let trips: Vec<[u8; 12]> = digests.iter().map(|d| trip_from_digest(d)).collect();
+    let extract = {
+        let mut idx = 0usize;
+        time_stage(8, 100_000, || {
+            let base = (idx % 8) * 8;
+            idx += 1;
+            let mut out = [[0u8; 12]; 8];
+            for l in 0..8 {
+                out[l] = trip_from_digest(&digests[base + l]);
+            }
+            black_box(&out);
+        })
+    };
+    let mat = {
+        let mut idx = 0usize;
+        time_stage(8, 100_000, || {
+            let base = (idx % 8) * 8;
+            idx += 1;
+            let mut n = 0usize;
+            for l in 0..8 {
+                for pat in pat_b.iter() {
+                    if pat.matches(&trips[base + l]) {
+                        n += 1;
+                    }
+                }
+            }
+            black_box(n);
+        })
+    };
+
+    // ---- 62-mode fill + pipeline ----
+    // Fill is measured over a long run per rep (8192 keys): an
+    // 8-key rep would charge the odometer's seek/construction
+    // to every batch, which the engine does not pay.
+    let fill62 = time_stage(8192, 200, || {
+        let mut odo = KeyOdometer::new(CHARSET, 12);
+        odo.seek(987_654_321);
+        let mut keybuf = [[0u8; 55]; 8];
+        for i in 0..8192 {
+            keybuf[i % 8][..12].copy_from_slice(odo.key());
+            odo.increment();
+        }
+        black_box(&keybuf);
+    });
+    let pipe62 = time_stage(8192, 200, || {
+        let hits = search_b_range(987_654_321, 8192, 12, &pat_b, BMode::Simd);
+        black_box(&hits);
+    });
+
+    // ---- SJIS fill (two shapes) + pipeline ----
+    let sjis = KeySpace::from_config("sjis", 12, 12).ok_or("sjis B space")?;
+    let sp = match &sjis {
+        KeySpace::Sjis(sp) => sp.clone(),
+        _ => unreachable!(),
+    };
+    let pair_shape = sp
+        .shapes
+        .iter()
+        .position(|s| s.widths.iter().all(|&w| w == 2))
+        .ok_or("all-pairs shape")?;
+    let mut sjis_lines = Vec::new();
+    for (label, shape) in [("shape0", 0usize), ("pairs", pair_shape)] {
+        let fill = time_stage(8192, 200, || {
+            let mut odo = ShapeOdometer::new(&sp, shape, 1_000_000);
+            let mut keybuf = [[0u8; 55]; 8];
+            for i in 0..8192 {
+                keybuf[i % 8][..12].copy_from_slice(odo.key());
+                odo.advance();
+            }
+            black_box(&keybuf);
+        });
+        let item = SjisItem {
+            shape,
+            local_start: 1_000_000,
+            global_base: 1_000_000,
+            count: 8192,
+        };
+        let pipe = time_stage(8192, 200, || {
+            let hits = search_b_range_sjis(&sp, &item, &pat_b, BMode::Simd);
+            black_box(&hits);
+        });
+        sjis_lines.push(format!(
+            "PROFILE_B sjis-{} fill={:.1} pipeline={:.1}",
+            label, fill, pipe
+        ));
+    }
+
+    // ---- engine 1T lines (all three charsets) ----
+    let engine = CpuEngine::new(1);
+    let n = 1usize << 22;
+    let mut engine_lines = Vec::new();
+    for (label, space) in [
+        ("62", KeySpace::Alnum62 { key_len: 12 }),
+        ("sjis", sjis),
+        (
+            "symbols",
+            KeySpace::from_config("symbols", 12, 12).ok_or("symbols B space")?,
+        ),
+    ] {
+        let t0 = Instant::now();
+        engine.search_b_multi(0, n, &space, &flat_b, &pat_b)?;
+        let ns = t0.elapsed().as_nanos() as f64 / n as f64;
+        engine_lines.push(format!("PROFILE_B engine1t-{} ns={:.1}", label, ns));
+    }
+
+    println!(
+        "PROFILE_B 62 fill={:.1} hash={:.1} extract={:.1} match={:.1} pipeline={:.1} (ns/candidate)",
+        fill62, hash, extract, mat, pipe62
+    );
+    for l in sjis_lines {
+        println!("{}", l);
+    }
+    for l in engine_lines {
+        println!("{}", l);
+    }
+    Ok(())
+}
+
 /// `test-des-simd` mode: cross-check the platform SIMD bitslice
 /// path against the Phase 6 scalar bitslice ON THIS MACHINE —
 /// 25,600 random key/salt cases plus the full 65,536-pair salt
@@ -1504,6 +1814,118 @@ pub fn test_sha1_simd() -> Result<(), BoxErr> {
         }
     }
     println!("SHA1_SIMD_TEST checked={} ok=true", checked);
+    Ok(())
+}
+
+/// `test-sha1-fused` mode (Phase 17): the agreement harness
+/// for the fused B path. >= 1M keys of exactly 12 bytes —
+/// 62-mode-shaped, SJIS double-byte, SJIS mixed, symbol-shaped
+/// and random — must produce bit-identical trips through
+/// [`trip_b_batch8_words12`] (words in, state words out) and
+/// the oracle [`trip_b_bytes`]. This gates the engine
+/// integration: the fused path only ever runs after this
+/// agreement holds.
+pub fn test_sha1_fused() -> Result<(), BoxErr> {
+    if !trip_core::sha1_simd::sha1_simd_usable() {
+        println!("SHA1_FUSED_TEST usable=false (no AVX2 path on this machine/build)");
+        return Ok(());
+    }
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+    }
+    let mut rng = Lcg(0xA0761D6478BD642F);
+    const LEADS: [u8; 6] = [0x81, 0x82, 0x88, 0x9F, 0xE0, 0xEA];
+    const TRAILS: [u8; 5] = [0x40, 0x7E, 0x81, 0xA0, 0xFC];
+    // 131,072 batches x 8 lanes = 1,048,576 keys.
+    let batches = 131_072usize;
+    let mut checked = 0usize;
+    for b in 0..batches {
+        let mut owned = [[0u8; 12]; 8];
+        for l in 0..8 {
+            match (b + l) % 5 {
+                // 62-mode-shaped.
+                0 => {
+                    for i in 0..12 {
+                        owned[l][i] = CHARSET[(rng.next() % 62) as usize];
+                    }
+                }
+                // SJIS double-byte.
+                1 => {
+                    for p in 0..6 {
+                        owned[l][2 * p] = LEADS[(rng.next() % 6) as usize];
+                        owned[l][2 * p + 1] = TRAILS[(rng.next() % 5) as usize];
+                    }
+                }
+                // SJIS mixed: singles, halfwidth, pairs.
+                2 => {
+                    let mut i = 0;
+                    while i < 12 {
+                        match rng.next() % 3 {
+                            0 if i + 1 < 12 => {
+                                owned[l][i] = LEADS[(rng.next() % 6) as usize];
+                                owned[l][i + 1] = TRAILS[(rng.next() % 5) as usize];
+                                i += 2;
+                            }
+                            1 => {
+                                owned[l][i] = 0xA1 + (rng.next() % 0x3F) as u8;
+                                i += 1;
+                            }
+                            _ => {
+                                owned[l][i] = 0x21 + (rng.next() % 0x5E) as u8;
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                // Symbol-shaped (Phase 16 charset, incl. the
+                // position-0 '#'/'$' bytes — hashing does not
+                // classify, every byte string is in scope).
+                3 => {
+                    for i in 0..12 {
+                        owned[l][i] =
+                            trip_core::keymap::CHARSET_SYMBOLS[(rng.next() % 93) as usize];
+                    }
+                }
+                // Random bytes.
+                _ => {
+                    for i in 0..12 {
+                        owned[l][i] = rng.next() as u8;
+                    }
+                }
+            }
+        }
+        let (mut w0, mut w1, mut w2) = ([0u32; 8], [0u32; 8], [0u32; 8]);
+        for l in 0..8 {
+            w0[l] = u32::from_be_bytes(owned[l][0..4].try_into().unwrap());
+            w1[l] = u32::from_be_bytes(owned[l][4..8].try_into().unwrap());
+            w2[l] = u32::from_be_bytes(owned[l][8..12].try_into().unwrap());
+        }
+        let got = trip_b_batch8_words12(&w0, &w1, &w2)
+            .ok_or("SHA1 fused path declined a batch inside its stated scope")?;
+        for l in 0..8 {
+            let want = trip_b_bytes(&owned[l]);
+            if got[l] != want {
+                return Err(format!(
+                    "SHA1 FUSED mismatch: batch {} lane {} key {:?}: fused {:?} vs oracle {:?}",
+                    b,
+                    l,
+                    &owned[l][..],
+                    String::from_utf8_lossy(&got[l]),
+                    String::from_utf8_lossy(&want),
+                )
+                .into());
+            }
+            checked += 1;
+        }
+    }
+    println!("SHA1_FUSED_TEST checked={} ok=true", checked);
     Ok(())
 }
 

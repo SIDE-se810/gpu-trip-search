@@ -637,6 +637,37 @@ fn sjis_bench(gpu: &Gpu) -> GpuResult<()> {
     Ok(())
 }
 
+/// Phase 16 performance gate: symbol-mode throughput vs
+/// 62-mode, same harness as [`sjis_bench`].
+fn symbols_bench(gpu: &Gpu) -> GpuResult<()> {
+    use trip_core::keyspace::KeySpace;
+    use trip_core::pattern::SchemeKind;
+    let alnum_b = KeySpace::Alnum62 { key_len: 12 };
+    let alnum_a = KeySpace::Alnum62 { key_len: 8 };
+    let sym_b = KeySpace::from_config("symbols", 12, 12).ok_or("symbols B space")?;
+    let sym_a = KeySpace::from_config("symbols", 10, 8).ok_or("symbols A space")?;
+
+    let gb62 = bench_space(gpu, SchemeKind::B, &alnum_b, 1 << 28, 2)?;
+    let gbsy = bench_space(gpu, SchemeKind::B, &sym_b, 1 << 28, 2)?;
+    let ga62 = bench_space(gpu, SchemeKind::A, &alnum_a, 1 << 26, 2)?;
+    let gasy = bench_space(gpu, SchemeKind::A, &sym_a, 1 << 26, 2)?;
+    println!("SYMBOLS_BENCH GPU_B_62 {:.1} M/s", gb62 / 1e6);
+    println!("SYMBOLS_BENCH GPU_B_SYM {:.1} M/s", gbsy / 1e6);
+    println!("SYMBOLS_BENCH GPU_A_62 {:.1} M/s", ga62 / 1e6);
+    println!("SYMBOLS_BENCH GPU_A_SYM {:.1} M/s", gasy / 1e6);
+
+    let cpu = trip_gpu::cpu_engine::CpuEngine::new(16);
+    let cb62 = bench_space(&cpu, SchemeKind::B, &alnum_b, 1 << 22, 3)?;
+    let cbsy = bench_space(&cpu, SchemeKind::B, &sym_b, 1 << 22, 3)?;
+    let ca62 = bench_space(&cpu, SchemeKind::A, &alnum_a, 1 << 25, 1)?;
+    let casy = bench_space(&cpu, SchemeKind::A, &sym_a, 1 << 25, 1)?;
+    println!("SYMBOLS_BENCH CPU_B_62 {:.2} M/s", cb62 / 1e6);
+    println!("SYMBOLS_BENCH CPU_B_SYM {:.2} M/s", cbsy / 1e6);
+    println!("SYMBOLS_BENCH CPU_A_62 {:.2} M/s", ca62 / 1e6);
+    println!("SYMBOLS_BENCH CPU_A_SYM {:.2} M/s", casy / 1e6);
+    Ok(())
+}
+
 fn main() -> GpuResult<()> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "all".to_string());
     // Modes that must be able to run WITHOUT an OpenCL device are
@@ -656,6 +687,16 @@ fn main() -> GpuResult<()> {
         let engine = trip_gpu::cpu_engine::CpuEngine::new(threads);
         session::test_sjis_bruteforce(&engine)?;
         return session::test_session_sjis_cpu(threads);
+    }
+    if mode == "test-symbols-cpu" {
+        let threads = std::env::args()
+            .nth(2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(trip_gpu::cpu_engine::default_threads);
+        println!("SYMBOLS_CPU_TEST threads={}", threads);
+        let engine = trip_gpu::cpu_engine::CpuEngine::new(threads);
+        session::test_symbols_bruteforce(&engine)?;
+        return session::test_session_symbols_cpu(threads);
     }
     if mode == "test-session-cpu" {
         let threads = std::env::args()
@@ -678,8 +719,14 @@ fn main() -> GpuResult<()> {
     if mode == "test-sha1-simd" {
         return trip_gpu::cpu_engine::test_sha1_simd();
     }
+    if mode == "test-sha1-fused" {
+        return trip_gpu::cpu_engine::test_sha1_fused();
+    }
     if mode == "profile-a" {
         return trip_gpu::cpu_engine::profile_a();
+    }
+    if mode == "profile-b" {
+        return trip_gpu::cpu_engine::profile_b();
     }
     // Device preference (Phase 5 port): TRIP_DEVICE=cpu|gpu|<name
     // substring>; unset = first device of the default platform.
@@ -698,8 +745,15 @@ fn main() -> GpuResult<()> {
         session::test_sjis_bruteforce(&gpu)?;
         return session::test_session_sjis(&gpu);
     }
+    if mode == "test-symbols-gpu" {
+        session::test_symbols_bruteforce(&gpu)?;
+        return session::test_session_symbols(&gpu);
+    }
     if mode == "sjis-bench" {
         return sjis_bench(&gpu);
+    }
+    if mode == "symbols-bench" {
+        return symbols_bench(&gpu);
     }
     if mode == "verify" || mode == "all" {
         verify(&gpu)?;

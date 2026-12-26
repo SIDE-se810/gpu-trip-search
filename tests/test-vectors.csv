@@ -50,3 +50,16 @@ B,パスワード1234,a//92Bu.6tFF,computed on Shift_JIS bytes: python hashlib +
 B,ｱｲｳｴｵｶｷｸｹｺｻｼ,f18D0u1elk8x,computed on Shift_JIS bytes: python hashlib + perl Digest::SHA (Phase 13 SJIS),yes
 B,あいうえおかきくけこさしすせそ,ykDfASl5tNEr,computed on Shift_JIS bytes: python hashlib + perl Digest::SHA (Phase 13 SJIS),yes
 B,、、、、、、,xPxYR6kec0KT,computed on Shift_JIS bytes: python hashlib + perl Digest::SHA (Phase 13 SJIS),yes
+A,a!bcdefg,BRmEyvjVOU,computed: perl crypt + passlib pure-Python DES (Phase 16 symbols),yes
+A,x:yz1234,Gx/CqGmNRU,computed: perl crypt + passlib pure-Python DES (Phase 16 symbols),yes
+A,m`back12,q0qEnbO2cI,computed: perl crypt + passlib pure-Python DES (Phase 16 symbols),yes
+A,#sym1234,lqxygtAXAQ,computed: perl crypt + passlib pure-Python DES (Phase 16 symbols),yes
+A,abcd!fgh,t/Yx7CEji2,computed: perl crypt + passlib pure-Python DES (Phase 16 symbols),yes
+A,ab{defgh,KrWxz2YtEw,computed: perl crypt + passlib pure-Python DES (Phase 16 symbols),yes
+B,abc!defghijk,2Xsx/qYFMCDS,computed: python hashlib + perl Digest::SHA (Phase 16 symbols),yes
+B,p@ssw0rd!234,E7kYuCA0tv4p,computed: python hashlib + perl Digest::SHA (Phase 16 symbols),yes
+B,~XYZabc12345,QjSAoTgoIocf,computed: python hashlib + perl Digest::SHA (Phase 16 symbols),yes
+B,ab#cdefghijk,aWO8f/Ar6een,computed: python hashlib + perl Digest::SHA (Phase 16 symbols),yes
+B,ab$defghijkl,nh41MEjYpXAB,computed: python hashlib + perl Digest::SHA (Phase 16 symbols),yes
+B,a.b/c.d/e.fg,/xi3O8aNWgVB,computed: python hashlib + perl Digest::SHA (Phase 16 symbols),yes
+B,000!cdefghij,lU5qYKBxWkUA,computed: python hashlib + perl Digest::SHA (Phase 16 symbols),yes

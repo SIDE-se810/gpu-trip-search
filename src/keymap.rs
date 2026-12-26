@@ -12,6 +12,27 @@
 /// The default search charset, in counter-digit order (spec §4.2).
 pub const CHARSET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
+/// The symbol characters the symbols charset adds on top of the
+/// alphanumeric 62 (Phase 16), in ascending byte order.
+///
+/// The set is the ASCII symbol subset of the MERIKEN Finder 0.10
+/// 1-byte key table (the SJIS mode's `singles`): every printable
+/// ASCII symbol except `,` (0x2C), which the reference table
+/// excludes — the printable ASCII symbol set has 32 members, so
+/// this subset has **31**. The exclusion is load-bearing here
+/// too: `,` is the session-file field separator, so a symbol key
+/// can never corrupt `hits.csv` (the same reason the SJIS
+/// singles exclude it).
+pub const SYMBOL_EXTRA: &[u8; 31] = b"!\"#$%&'()*+-./:;<=>?@[\\]^_`{|}~";
+
+/// The symbols charset (Phase 16; spec §4.2's optional symbol
+/// extension): digits 0..62 are the alphanumeric 62 in spec
+/// order, digits 62..93 are [`SYMBOL_EXTRA`] in ascending byte
+/// order. Total radix 93 (91 at scheme B position 0, where `#`
+/// and `$` are excluded — see [`crate::keyspace`]).
+pub const CHARSET_SYMBOLS: &[u8; 93] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!\"#$%&'()*+-./:;<=>?@[\\]^_`{|}~";
+
 /// Map a counter to a key of `len` bytes using `charset` as the digit
 /// alphabet. Counters that need more digits than `len` provides wrap
 /// (their high digits are dropped); callers keep counters below
@@ -85,6 +106,20 @@ impl<'a> KeyOdometer<'a> {
         &self.key
     }
 
+    /// The current key as three big-endian message words
+    /// (Phase 17 fused SHA-1 input). Only meaningful for a
+    /// 12-digit odometer; returns None otherwise.
+    pub fn words12(&self) -> Option<(u32, u32, u32)> {
+        if self.key.len() != 12 {
+            return None;
+        }
+        Some((
+            u32::from_be_bytes(self.key[0..4].try_into().unwrap()),
+            u32::from_be_bytes(self.key[4..8].try_into().unwrap()),
+            u32::from_be_bytes(self.key[8..12].try_into().unwrap()),
+        ))
+    }
+
     /// Advance by one counter (odometer step: the last digit
     /// increments; carries ripple left and update only the digit
     /// positions that change). Stepping past the largest
@@ -154,6 +189,23 @@ mod tests {
         assert_eq!(CHARSET[35], b'Z');
         assert_eq!(CHARSET[36], b'a');
         assert_eq!(CHARSET[61], b'z');
+    }
+
+    #[test]
+    fn symbol_charset_layout() {
+        assert_eq!(CHARSET_SYMBOLS.len(), 93);
+        assert_eq!(&CHARSET_SYMBOLS[..62], &CHARSET[..]);
+        assert_eq!(&CHARSET_SYMBOLS[62..], &SYMBOL_EXTRA[..]);
+        // Symbols are in ascending byte order, contain no
+        // alphanumeric and no ','.
+        assert!(SYMBOL_EXTRA.windows(2).all(|w| w[0] < w[1]));
+        assert!(SYMBOL_EXTRA.iter().all(|&c| !c.is_ascii_alphanumeric()));
+        assert!(!SYMBOL_EXTRA.contains(&b','));
+        // The 32 printable ASCII symbols minus ',' == the set.
+        let printable: Vec<u8> = (0x21u8..=0x7E)
+            .filter(|&c| !c.is_ascii_alphanumeric() && c != b',')
+            .collect();
+        assert_eq!(printable, SYMBOL_EXTRA.to_vec());
     }
 
     #[test]

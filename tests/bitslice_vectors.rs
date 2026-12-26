@@ -87,7 +87,7 @@ fn scheme_a_csv_rows_via_bitslice() {
         }
         cases.push((key_bytes(&row[1]), row[2].clone()));
     }
-    assert_eq!(cases.len(), 30, "expected the 19 Phase 0 + 11 Phase 13 scheme A rows");
+    assert_eq!(cases.len(), 36, "expected the 19 Phase 0 + 11 Phase 13 + 6 Phase 16 scheme A rows");
 
     // Pack the cases into one batch of 64 lanes and run the
     // bitslice path once. Unused lanes get a valid filler salt

@@ -177,7 +177,7 @@ impl session::ChunkBackend for Gpu {
             // segment launches of one call are enqueued
             // back-to-back and read back once (see
             // sjis_launch_batch).
-            KeySpace::Sjis(sp) => Ok(self.sjis_launch_batch(
+            KeySpace::Sjis(sp) | KeySpace::Symbols(sp) => Ok(self.sjis_launch_batch(
                 false,
                 sp,
                 &sp.segments(start, n as u64),
@@ -199,7 +199,7 @@ impl session::ChunkBackend for Gpu {
                 let local = if n % 64 == 0 { Some(64) } else { None };
                 Ok(self.search_a_fast_multi(start, n, flat, local)?)
             }
-            KeySpace::Sjis(sp) => Ok(self.sjis_launch_batch(
+            KeySpace::Sjis(sp) | KeySpace::Symbols(sp) => Ok(self.sjis_launch_batch(
                 true,
                 sp,
                 &sp.segments(start, n as u64),

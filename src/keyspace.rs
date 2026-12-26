@@ -34,7 +34,7 @@
 //! segment never crosses a block boundary, so segments stay
 //! shape-uniform exactly as in Phase 13.
 
-use crate::keymap::{counter_to_key, key_to_counter, CHARSET};
+use crate::keymap::{counter_to_key, key_to_counter, CHARSET, CHARSET_SYMBOLS};
 use crate::pattern::SchemeKind;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,6 +52,13 @@ pub const SJIS_QUANTUM: u64 = 1 << 20;
 /// are rejected on resume, since the same global counter now
 /// names a different key.
 pub const SJIS_ORDER_NAME: &str = "interleave1";
+
+/// Interleave quantum of the flat (single-shape) spaces built
+/// by [`SjisSpace::flat`] (Phase 16 symbol mode). With one
+/// shape the interleave is the identity, so the quantum only
+/// sets the segment size; a large quantum keeps one segment
+/// per engine chunk instead of one per 2^20 counters.
+pub const FLAT_QUANTUM: u64 = 1 << 40;
 
 /// Lead-byte ranges of `IS_FIRST_BYTE_SJIS` (Finder 0.10): 39 values.
 const LEAD_RANGES: &[(u8, u8)] = &[(0x81, 0x84), (0x88, 0x9F), (0xE0, 0xEA)];
@@ -151,6 +158,34 @@ impl SjisTables {
             singles_first,
             pairs,
             leads,
+        }
+    }
+
+    /// The Phase 16 symbol-mode tables: the 93-byte symbols
+    /// charset ([`CHARSET_SYMBOLS`]) as the single table, no
+    /// pairs and no leads (the space built on these tables is
+    /// the single all-width-1 shape of [`SjisSpace::flat`]).
+    /// `exclude_first_hash_dollar` mirrors the SJIS scheme B
+    /// rule (true for scheme B, false for scheme A): a >=
+    /// 12-byte key starting with `#`/`$` does not classify as
+    /// scheme B (Phase 0 fact), so those two bytes leave the
+    /// position-0 table and the position-0 radix is 91.
+    pub fn symbols(exclude_first_hash_dollar: bool) -> SjisTables {
+        let singles = CHARSET_SYMBOLS.to_vec();
+        let singles_first = if exclude_first_hash_dollar {
+            singles
+                .iter()
+                .copied()
+                .filter(|&c| c != b'#' && c != b'$')
+                .collect()
+        } else {
+            singles.clone()
+        };
+        SjisTables {
+            singles,
+            singles_first,
+            pairs: Vec::new(),
+            leads: Vec::new(),
         }
     }
 
@@ -343,8 +378,6 @@ impl SjisSpace {
         lone_lead: bool,
         quantum: u64,
     ) -> SjisSpace {
-        assert!(quantum > 0, "interleave quantum must be positive");
-        let tables = Arc::new(tables);
         let mut width_seqs: Vec<Vec<u8>> = Vec::new();
         compositions(byte_len, &mut Vec::new(), &mut width_seqs);
         if lone_lead && byte_len >= 1 {
@@ -355,6 +388,36 @@ impl SjisSpace {
                 width_seqs.push(p);
             }
         }
+        SjisSpace::build(tables, width_seqs, byte_len, lone_lead, quantum)
+    }
+
+    /// A flat space (Phase 16 symbol mode): exactly ONE shape,
+    /// all positions width 1 over the given tables. The
+    /// interleave degenerates to the identity (global counter
+    /// == local counter, a plain mixed-radix odometer whose
+    /// only irregularity is the position-0 radix), and every
+    /// engine path built for SJIS shapes — segment splitting,
+    /// the fused DES search, the table-driven GPU kernels —
+    /// applies unchanged.
+    pub fn flat(tables: SjisTables, byte_len: usize) -> SjisSpace {
+        SjisSpace::build(
+            tables,
+            vec![vec![1u8; byte_len]],
+            byte_len,
+            false,
+            FLAT_QUANTUM,
+        )
+    }
+
+    fn build(
+        tables: SjisTables,
+        width_seqs: Vec<Vec<u8>>,
+        byte_len: usize,
+        lone_lead: bool,
+        quantum: u64,
+    ) -> SjisSpace {
+        assert!(quantum > 0, "interleave quantum must be positive");
+        let tables = Arc::new(tables);
         let mut shapes = Vec::with_capacity(width_seqs.len());
         let mut shape_index = HashMap::new();
         let mut total = 0u128;
@@ -537,7 +600,14 @@ impl SjisSpace {
                 } else {
                     &self.tables.singles
                 };
-                let d = table.binary_search(&b).ok()?;
+                // Linear scan, not binary search: the singles
+                // tables are in DIGIT order, which for the
+                // symbol tables (Phase 16) is not byte order.
+                // (The SJIS tables happen to be ascending, but
+                // nothing here may rely on that; this lookup
+                // runs once per recovered hit, never per
+                // candidate.)
+                let d = table.iter().position(|&c| c == b)?;
                 widths.push(1);
                 digits.push(d as u32);
                 i += 1;
@@ -636,6 +706,20 @@ impl<'a> ShapeOdometer<'a> {
         &self.key
     }
 
+    /// The current key as three big-endian message words
+    /// (Phase 17 fused SHA-1 input). Only meaningful for a
+    /// 12-byte shape; returns None otherwise.
+    pub fn words12(&self) -> Option<(u32, u32, u32)> {
+        if self.key.len() != 12 {
+            return None;
+        }
+        Some((
+            u32::from_be_bytes(self.key[0..4].try_into().unwrap()),
+            u32::from_be_bytes(self.key[4..8].try_into().unwrap()),
+            u32::from_be_bytes(self.key[8..12].try_into().unwrap()),
+        ))
+    }
+
     /// Advance to the next key in the shape; false when the
     /// shape is exhausted.
     pub fn advance(&mut self) -> bool {
@@ -676,13 +760,21 @@ impl<'a> ShapeOdometer<'a> {
 pub enum KeySpace {
     Alnum62 { key_len: usize },
     Sjis(SjisSpace),
+    /// Phase 16 symbol mode (alnum62 + 31 ASCII symbols,
+    /// radix 93; 91 at scheme B position 0). Internally a
+    /// single-shape [`SjisSpace`] from [`SjisSpace::flat`], so
+    /// every SJIS engine path applies; it is a distinct
+    /// variant because the charset id recorded in sessions
+    /// (`"symbols"`) and the resume checks differ.
+    Symbols(SjisSpace),
 }
 
 impl KeySpace {
     /// The space for a session configuration: `charset` is
-    /// `"alnum62"` or `"sjis"`; `digits` selects the scheme;
-    /// `key_len` is the key length for alnum62 (ignored for
-    /// sjis, where the byte length follows from the scheme).
+    /// `"alnum62"`, `"sjis"` or `"symbols"`; `digits` selects
+    /// the scheme; `key_len` is the key length for alnum62
+    /// and symbols (ignored for sjis, where the byte length
+    /// follows from the scheme).
     pub fn from_config(charset: &str, digits: u32, key_len: usize) -> Option<KeySpace> {
         match charset {
             "alnum62" => Some(KeySpace::Alnum62 { key_len }),
@@ -696,6 +788,19 @@ impl KeySpace {
                 };
                 Some(KeySpace::Sjis(SjisSpace::for_scheme(scheme)))
             }
+            "symbols" => {
+                let exclude = if digits == 10 {
+                    false
+                } else if digits == 12 {
+                    true
+                } else {
+                    return None;
+                };
+                Some(KeySpace::Symbols(SjisSpace::flat(
+                    SjisTables::symbols(exclude),
+                    key_len,
+                )))
+            }
             _ => None,
         }
     }
@@ -704,6 +809,7 @@ impl KeySpace {
         match self {
             KeySpace::Alnum62 { .. } => "alnum62",
             KeySpace::Sjis(_) => "sjis",
+            KeySpace::Symbols(_) => "symbols",
         }
     }
 
@@ -711,12 +817,21 @@ impl KeySpace {
         matches!(self, KeySpace::Sjis(_))
     }
 
+    /// The shape-based space behind the SJIS and symbol
+    /// charsets (engines route both through the same paths).
+    pub fn shape_space(&self) -> Option<&SjisSpace> {
+        match self {
+            KeySpace::Sjis(space) | KeySpace::Symbols(space) => Some(space),
+            KeySpace::Alnum62 { .. } => None,
+        }
+    }
+
     /// Enumerated key byte length (alnum62: the key length;
     /// sjis: the space's fixed byte length).
     pub fn byte_len(&self) -> usize {
         match self {
             KeySpace::Alnum62 { key_len } => *key_len,
-            KeySpace::Sjis(space) => space.byte_len,
+            KeySpace::Sjis(space) | KeySpace::Symbols(space) => space.byte_len,
         }
     }
 
@@ -724,7 +839,7 @@ impl KeySpace {
     pub fn total(&self) -> u128 {
         match self {
             KeySpace::Alnum62 { key_len } => 62u128.pow(*key_len as u32),
-            KeySpace::Sjis(space) => space.total,
+            KeySpace::Sjis(space) | KeySpace::Symbols(space) => space.total,
         }
     }
 
@@ -734,7 +849,7 @@ impl KeySpace {
     pub fn key_at(&self, counter: u64) -> Option<Vec<u8>> {
         match self {
             KeySpace::Alnum62 { key_len } => Some(counter_to_key(counter, CHARSET, *key_len)),
-            KeySpace::Sjis(space) => space.key_at(counter),
+            KeySpace::Sjis(space) | KeySpace::Symbols(space) => space.key_at(counter),
         }
     }
 
@@ -747,7 +862,7 @@ impl KeySpace {
                 }
                 key_to_counter(key, CHARSET)
             }
-            KeySpace::Sjis(space) => space.key_to_counter(key),
+            KeySpace::Sjis(space) | KeySpace::Symbols(space) => space.key_to_counter(key),
         }
     }
 }
@@ -789,6 +904,103 @@ mod tests {
         assert_eq!(b.shapes.len(), 233);
         assert_eq!(b.total, 2_054_302_415_503_886_471_932_212_489u128);
         assert_eq!(b.char_count_range(), (6, 12));
+    }
+
+    #[test]
+    fn symbol_tables_definition() {
+        let a = SjisTables::symbols(false);
+        assert_eq!(a.singles.len(), 93);
+        assert_eq!(a.singles_first.len(), 93);
+        assert!(a.pairs.is_empty());
+        assert!(a.leads.is_empty());
+        let b = SjisTables::symbols(true);
+        assert_eq!(b.singles.len(), 93);
+        assert_eq!(b.singles_first.len(), 91);
+        assert!(!b.singles_first.contains(&b'#'));
+        assert!(!b.singles_first.contains(&b'$'));
+        assert!(b.singles_first.contains(&b'%'));
+        // The symbol extras are exactly the ASCII-symbol subset
+        // of the MERIKEN 1-byte table (both in ascending order).
+        let meriken = SjisTables::meriken_finder_010(false);
+        let subset: Vec<u8> = meriken
+            .singles
+            .iter()
+            .copied()
+            .filter(|&c| c < 0x80 && !c.is_ascii_alphanumeric())
+            .collect();
+        assert_eq!(subset.len(), 31);
+        assert_eq!(a.singles[62..], subset[..]);
+    }
+
+    #[test]
+    fn symbol_space_totals_and_oracles() {
+        let a = KeySpace::from_config("symbols", 10, 8).unwrap();
+        assert_eq!(a.charset_name(), "symbols");
+        assert_eq!(a.total(), 5_595_818_096_650_401u128); // 93^8
+        assert_eq!(a.byte_len(), 8);
+        // Phase 16 vectors, computed independently (Python
+        // model + two trip routes; see the phase 16 log).
+        assert_eq!(
+            a.key_to_counter(b"a!bcdefg"),
+            Some(2_206_496_804_575_107)
+        );
+        assert_eq!(a.key_at(2_206_496_804_575_107).unwrap(), b"a!bcdefg");
+        // '#' at position 0 is fine for scheme A.
+        assert!(a.key_to_counter(b"#sym1234").is_some());
+
+        let b = KeySpace::from_config("symbols", 12, 12).unwrap();
+        assert_eq!(b.total(), 409_594_226_565_835_820_341_287u128); // 91 * 93^11
+        assert_eq!(
+            b.key_to_counter(b"000!cdefghij"),
+            Some(349_252_699_294_308_138)
+        );
+        assert_eq!(
+            b.key_at(349_252_699_294_308_138).unwrap(),
+            b"000!cdefghij"
+        );
+        // '#' / '$' at position 0 do not classify as scheme B.
+        // (At 12 bytes every nonzero position-0 digit overflows
+        // u64 anyway — 93^11 > 2^64 — so the rule itself is
+        // asserted on a short flat space over the same tables.)
+        assert_eq!(b.key_to_counter(b"#bc!defghijk"), None);
+        assert_eq!(b.key_to_counter(b"$bc!defghijk"), None);
+        let short = SjisSpace::flat(SjisTables::symbols(true), 4);
+        assert_eq!(short.key_to_counter(b"#abc"), None);
+        assert_eq!(short.key_to_counter(b"$abc"), None);
+        assert!(short.key_to_counter(b"%abc").is_some());
+        assert!(short.key_to_counter(b"~abc").is_some());
+        assert_eq!(short.total, 91 * 93 * 93 * 93);
+        // Digit order (LSD = last position): the last position
+        // cycles the full 93-table first, so counter 91 is the
+        // symbol '}' (table index 91) at the last position and
+        // counter 93 carries one into position 10.
+        assert_eq!(b.key_at(0).unwrap(), b"000000000000");
+        assert_eq!(b.key_at(91).unwrap(), b"00000000000}");
+        assert_eq!(b.key_at(93).unwrap(), b"000000000010");
+        assert_eq!(a.key_at(0).unwrap(), b"00000000");
+        assert_eq!(a.key_at(93).unwrap(), b"00000010");
+        // ',' is not in the space at all.
+        assert_eq!(a.key_to_counter(b"a,bcdefg"), None);
+    }
+
+    #[test]
+    fn symbol_flat_odometer_matches_key_at() {
+        // The odometer (engine key generation) and the direct
+        // mixed-radix mapping agree over a prefix of both
+        // symbol spaces, including across the position-0 radix
+        // boundary of the B space.
+        for (digits, key_len) in [(10u32, 8usize), (12, 12)] {
+            let sp = match KeySpace::from_config("symbols", digits, key_len).unwrap() {
+                KeySpace::Symbols(sp) => sp,
+                _ => unreachable!(),
+            };
+            assert_eq!(sp.shapes.len(), 1);
+            let mut odo = ShapeOdometer::new(&sp, 0, 0);
+            for c in 0..200_000u64 {
+                assert_eq!(odo.key(), sp.key_at(c).unwrap(), "counter {c}");
+                odo.advance();
+            }
+        }
     }
 
     fn tiny_space() -> SjisSpace {

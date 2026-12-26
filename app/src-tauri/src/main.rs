@@ -225,7 +225,7 @@ struct StartRequest {
     engine: String,
     /// CPU worker count when engine == "cpu".
     threads: Option<usize>,
-    /// Key mode (Phase 13): "alnum62" | "sjis". Absent = alnum62.
+    /// Key mode (Phase 13/16): "alnum62" | "sjis" | "symbols". Absent = alnum62.
     #[serde(default = "default_charset")]
     charset: String,
 }
@@ -767,9 +767,9 @@ fn start_search(app: AppHandle, state: State<'_, AppState>, req: StartRequest) -
     if req.session_dir.trim().is_empty() {
         return Err("セッションフォルダを指定してください".to_string());
     }
-    if req.charset != "alnum62" && req.charset != "sjis" {
+    if req.charset != "alnum62" && req.charset != "sjis" && req.charset != "symbols" {
         return Err(format!(
-            "文字種 '{}' は未対応です（alnum62 / sjis のいずれかを指定してください）",
+            "文字種 '{}' は未対応です（alnum62 / sjis / symbols のいずれかを指定してください）",
             req.charset
         ));
     }
@@ -906,6 +906,13 @@ fn get_space_info(charset: String, digits: u32) -> Result<SpaceInfoDto, String> 
                 total: space.total().to_string(),
             }
         }
+        KeySpace::Symbols(sp) => SpaceInfoDto {
+            byte_length: sp.byte_len,
+            char_min: sp.byte_len,
+            char_max: sp.byte_len,
+            shapes: sp.shapes.len(),
+            total: space.total().to_string(),
+        },
     })
 }
 

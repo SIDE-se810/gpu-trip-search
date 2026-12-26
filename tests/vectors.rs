@@ -107,7 +107,7 @@ fn all_phase0_vectors() {
             failures.push(format!("scheme={scheme} key={key:?} want {trip} got {got:?}"));
         }
     }
-    assert_eq!(checked, 51, "expected 33 Phase 0 rows + 18 Phase 13 SJIS rows");
+    assert_eq!(checked, 64, "expected 33 Phase 0 rows + 18 Phase 13 SJIS rows + 13 Phase 16 symbol rows");
     assert!(
         failures.is_empty(),
         "{} vector(s) failed:\n{}",

@@ -175,7 +175,7 @@ const BOARDS = [
 
 export default function App() {
   const [digits, setDigits] = useState<10 | 12>(12);
-  const [charset, setCharset] = useState<"alnum62" | "sjis">("alnum62");
+  const [charset, setCharset] = useState<"alnum62" | "sjis" | "symbols">("alnum62");
   const [spaceInfo, setSpaceInfo] = useState<SpaceInfo | null>(null);
   const [engine, setEngine] = useState<"gpu" | "cpu">("gpu");
   const [threads, setThreads] = useState(8);
@@ -585,7 +585,7 @@ export default function App() {
               </button>
             ))}
           </div>
-          {charset === "alnum62" ? (
+          {charset !== "sjis" ? (
             <dl className="mt-3 space-y-1 text-sm">
               <div className="flex justify-between">
                 <dt className="text-sub">キー長</dt>
@@ -593,7 +593,11 @@ export default function App() {
               </div>
               <div className="flex justify-between">
                 <dt className="text-sub">変換順序</dt>
-                <dd className="font-mono text-xs leading-5">0-9 → A-Z → a-z</dd>
+                <dd className="font-mono text-xs leading-5">
+                  {charset === "symbols"
+                    ? "0-9 → A-Z → a-z → 記号"
+                    : "0-9 → A-Z → a-z"}
+                </dd>
               </div>
               {spaceInfo && (
                 <div className="flex justify-between">
@@ -642,10 +646,28 @@ export default function App() {
               方式AはDESが使う先頭8バイトのみを列挙します（残り2バイトはトリップに影響しません）。ヒットしたキーは8バイトの前置部分として記録されます。
             </p>
           )}
+          {charset === "symbols" && digits === 12 && (
+            <p className="mt-2 text-xs leading-relaxed text-sub">
+              方式Bでは先頭文字に # と $ は使えません（12バイト以上のキーでは方式Bとして扱われないため、先頭のみ91文字）。総空間は約4.10×10²³です。
+            </p>
+          )}
+          {charset === "symbols" && digits === 10 && (
+            <p className="mt-2 text-xs leading-relaxed text-sub">
+              記号はキーの全位置で使えます（salt位置の記号も仕様通りに処理されます）。
+            </p>
+          )}
           <label className="mt-2 flex items-center gap-2 text-sm text-sub">
-            <input type="checkbox" disabled className="accent-cyan-500" />
+            <input
+              type="checkbox"
+              checked={charset === "symbols"}
+              disabled={running || charset === "sjis"}
+              onChange={(e) =>
+                setCharset(e.target.checked ? "symbols" : "alnum62")
+              }
+              className="accent-cyan-500"
+            />
             記号を追加
-            <span className="text-xs">（未対応）</span>
+            <span className="text-xs">（英数字62＋記号31＝93文字）</span>
           </label>
         </div>
 
@@ -716,7 +738,11 @@ export default function App() {
               <div className="flex justify-between">
                 <dt className="text-sub">文字種</dt>
                 <dd>
-                  {info.charset === "sjis" ? "SJIS 全文" : "英数字 62文字"}
+                  {info.charset === "sjis"
+                    ? "SJIS 全文"
+                    : info.charset === "symbols"
+                      ? "英数字＋記号 93文字"
+                      : "英数字 62文字"}
                 </dd>
               </div>
               <div className="flex justify-between">

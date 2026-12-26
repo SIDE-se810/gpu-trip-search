@@ -54,29 +54,37 @@ pub fn sha1_multi_8(keys: &[&[u8]; 8]) -> Option<[[u8; 20]; 8]> {
 
 const H0: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
 
+/// Build the 16 message words of the padded single block for
+/// 8 keys, transposed into lane vectors.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sha1_multi_8_avx2(keys: &[&[u8]; 8]) -> [[u8; 20]; 8] {
-    // Build the padded single block per lane and transpose the
-    // 16 message words into lane vectors.
-    let mut w = [u32x8::splat(0); 16];
-    {
-        let mut words = [[0u32; 8]; 16];
-        for (lane, key) in keys.iter().enumerate() {
-            let mut block = [0u8; 64];
-            block[..key.len()].copy_from_slice(key);
-            block[key.len()] = 0x80;
-            block[60..64].copy_from_slice(&((key.len() as u64) * 8).to_be_bytes()[4..]);
-            for j in 0..16 {
-                words[j][lane] =
-                    u32::from_be_bytes(block[4 * j..4 * j + 4].try_into().unwrap());
-            }
-        }
+unsafe fn block_words_8(keys: &[&[u8]; 8]) -> [u32x8; 16] {
+    let mut words = [[0u32; 8]; 16];
+    for (lane, key) in keys.iter().enumerate() {
+        let mut block = [0u8; 64];
+        block[..key.len()].copy_from_slice(key);
+        block[key.len()] = 0x80;
+        block[60..64].copy_from_slice(&((key.len() as u64) * 8).to_be_bytes()[4..]);
         for j in 0..16 {
-            w[j] = u32x8::from(words[j]);
+            words[j][lane] = u32::from_be_bytes(block[4 * j..4 * j + 4].try_into().unwrap());
         }
     }
+    let mut w = [u32x8::splat(0); 16];
+    for j in 0..16 {
+        w[j] = u32x8::from(words[j]);
+    }
+    w
+}
 
+/// The 80 rounds over pre-built message words, returning the
+/// final state vectors h0..h4 (IV added). Shared by every
+/// entry point in this module (Phase 17 split it out of
+/// `sha1_multi_8_avx2` so the CPU engine's fused B path can
+/// feed it words synthesised directly from key counters and
+/// read trips out of the state without a digest round-trip).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sha1_compress16(mut w: [u32x8; 16]) -> [u32x8; 5] {
     let mut a = u32x8::splat(H0[0]);
     let mut b = u32x8::splat(H0[1]);
     let mut c = u32x8::splat(H0[2]);
@@ -120,13 +128,19 @@ unsafe fn sha1_multi_8_avx2(keys: &[&[u8]; 8]) -> [[u8; 20]; 8] {
         round!(t, b ^ c ^ d, 0xCA62C1D6u32);
     }
 
-    let h = [
+    [
         a + u32x8::splat(H0[0]),
         b + u32x8::splat(H0[1]),
         c + u32x8::splat(H0[2]),
         d + u32x8::splat(H0[3]),
         e + u32x8::splat(H0[4]),
-    ];
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sha1_multi_8_avx2(keys: &[&[u8]; 8]) -> [[u8; 20]; 8] {
+    let h = sha1_compress16(block_words_8(keys));
     let cols: [[u32; 8]; 5] = [
         h[0].to_array(),
         h[1].to_array(),
@@ -141,6 +155,52 @@ unsafe fn sha1_multi_8_avx2(keys: &[&[u8]; 8]) -> [[u8; 20]; 8] {
         }
     }
     out
+}
+
+/// Final SHA-1 state vectors (h0..h4, one u32 per lane) for
+/// 8 keys — the same computation as [`sha1_multi_8`] but
+/// stopping before the digest byte assembly, for callers
+/// that consume the state directly (Phase 17: the trip's 12
+/// Base64 chars depend only on h0, h1 and the top byte of
+/// h2). Same `None` conditions as [`sha1_multi_8`].
+pub fn sha1_state_8(keys: &[&[u8]; 8]) -> Option<[u32x8; 5]> {
+    if keys.iter().any(|k| k.len() > 55) {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if sha1_simd_usable() {
+            // SAFETY: AVX2 availability was just checked.
+            return Some(unsafe { sha1_compress16(block_words_8(keys)) });
+        }
+    }
+    None
+}
+
+/// Final SHA-1 state vectors for 8 keys of EXACTLY 12 bytes,
+/// supplied as their three big-endian message words (lane l's
+/// key bytes 0..4, 4..8, 8..12 as u32s). The remaining words
+/// of the padded block are constants for a 12-byte key
+/// (w3 = 0x80000000, w4..w14 = 0, w15 = 96), so the caller —
+/// the CPU engine's fused B path — synthesises them from its
+/// odometers without materialising key bytes or a padded
+/// block at all. `None` under the same conditions as
+/// [`sha1_multi_8`]'s SIMD availability check.
+pub fn sha1_state_8_words12(w0: &[u32; 8], w1: &[u32; 8], w2: &[u32; 8]) -> Option<[u32x8; 5]> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if sha1_simd_usable() {
+            let mut w = [u32x8::splat(0); 16];
+            w[0] = u32x8::from(*w0);
+            w[1] = u32x8::from(*w1);
+            w[2] = u32x8::from(*w2);
+            w[3] = u32x8::splat(0x8000_0000);
+            w[15] = u32x8::splat(96);
+            // SAFETY: AVX2 availability was just checked.
+            return Some(unsafe { sha1_compress16(w) });
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -243,6 +303,77 @@ mod tests {
                 .try_into()
                 .unwrap();
             check(&refs);
+        }
+    }
+
+    fn state_to_digests(h: &[u32x8; 5]) -> [[u8; 20]; 8] {
+        let cols: [[u32; 8]; 5] = [
+            h[0].to_array(),
+            h[1].to_array(),
+            h[2].to_array(),
+            h[3].to_array(),
+            h[4].to_array(),
+        ];
+        let mut out = [[0u8; 20]; 8];
+        for lane in 0..8 {
+            for i in 0..5 {
+                out[lane][4 * i..4 * i + 4].copy_from_slice(&cols[i][lane].to_be_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn state_entry_points_agree() {
+        if !sha1_simd_usable() {
+            return;
+        }
+        // sha1_state_8 must equal sha1_multi_8 lane for lane.
+        let keys: [&[u8]; 8] = [
+            b"00000001zNaM",
+            b"abc",
+            b"",
+            b"!!!!!!!!!!!!",
+            &[0x82, 0xA0, 0x82, 0xA0, 0x82, 0xA0, 0x82, 0xA0, 0x82, 0xA0, 0x82, 0xA0],
+            b"zzzzzzzzzzzz",
+            b"a",
+            &[0xFFu8; 55],
+        ];
+        let via_state = state_to_digests(&sha1_state_8(&keys).expect("state path"));
+        assert_eq!(via_state, sha1_multi_8(&keys).expect("digest path"));
+
+        // sha1_state_8_words12 over random 12-byte keys must
+        // reproduce the plain digest path exactly.
+        let mut state = 0x0123_4567_89AB_CDEFu64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..512 {
+            let mut owned = [[0u8; 12]; 8];
+            for lane in 0..8 {
+                for b in owned[lane].iter_mut() {
+                    *b = next() as u8;
+                }
+            }
+            let refs: [&[u8]; 8] = owned
+                .iter()
+                .map(|k| &k[..])
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let (mut w0, mut w1, mut w2) = ([0u32; 8], [0u32; 8], [0u32; 8]);
+            for lane in 0..8 {
+                w0[lane] = u32::from_be_bytes(owned[lane][0..4].try_into().unwrap());
+                w1[lane] = u32::from_be_bytes(owned[lane][4..8].try_into().unwrap());
+                w2[lane] = u32::from_be_bytes(owned[lane][8..12].try_into().unwrap());
+            }
+            let got = state_to_digests(
+                &sha1_state_8_words12(&w0, &w1, &w2).expect("words12 path"),
+            );
+            assert_eq!(got, sha1_multi_8(&refs).expect("digest path"));
         }
     }
 
