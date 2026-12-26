@@ -1,0 +1,19 @@
+# Phase 12-1-lite: pin the Windows/MSVC build to the Zen 3
+# target so a plain `cargo build --release` on ykdesk
+# reproduces the measured-fast binary (Phase 12-0 build A/B:
+# target-cpu=znver3 gave +3.6% scheme A / +2.6% scheme B over
+# the +avx2-only flags, all correctness gates green). Before
+# this file existed, the flags lived only in build scripts,
+# and a flagless build silently produced the 128-bit-pair
+# fallback for the `wide` u64x4 path while still reporting
+# simd256 (the Phase 7 trap).
+#
+# Consequence: Windows binaries built from this tree REQUIRE
+# an AVX2-class CPU (Zen 3 is the optimisation target). The
+# runtime feature checks still keep the code correct on paper,
+# but the compiler may emit AVX2/BMI2 instructions anywhere,
+# so treat AVX2 support as a hard requirement for the Windows
+# build. The section is target-scoped: Linux builds (Mint /
+# muse-node) are unaffected and keep using their RUSTFLAGS.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=znver3"]

@@ -1223,12 +1223,21 @@ fn parse_cli(args: &[String]) -> Result<CliArgs, BoxErr> {
 }
 
 /// Chunk size used for the CPU engine when the caller did not
-/// pick one: small enough that checkpoints and Ctrl-C stay
-/// responsive at CPU speeds (the GPU defaults in
-/// [`SearchConfig::default_chunk`] are 2^28 / 2^26).
+/// pick one. Scheme A is 2^25 since Phase 12-1-lite: the
+/// Phase 12-0 diagnostics measured the per-chunk session cost
+/// (checkpoint + barrier tail) at the old 2^21 default as
+/// -8.4% at 16 threads (-17.4% at 8), and 2^25 (~0.86 s per
+/// chunk at 5700X speeds) recovers it to -0.6% while staying
+/// far inside the 60 s checkpoint rule and keeping Ctrl-C
+/// responsive. Scheme B keeps 2^22 (its per-chunk cost was not
+/// part of the Phase 12-0 measurement). Chunk size is a pure
+/// run-time granularity: it is recorded nowhere in the session
+/// files, so changing it never affects resume compatibility.
+/// (The GPU defaults in [`SearchConfig::default_chunk`] are
+/// 2^28 / 2^26.)
 pub fn cpu_default_chunk(digits: u32) -> u64 {
     if digits == 10 {
-        1 << 21
+        1 << 25
     } else {
         1 << 22
     }

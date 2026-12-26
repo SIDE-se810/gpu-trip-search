@@ -119,11 +119,16 @@ fn platform_default_a_mode() -> AMode {
 /// `fused` enables the Phase 8 fused scheme A path
 /// ([`trip_core::des_search`]); it defaults on and is disabled
 /// by `TRIP_CPU_A_LEGACY=1` (kept for ablation measurement and
-/// as a kill switch).
+/// as a kill switch). `affinity` holds the Phase 12-1-lite
+/// worker pinning (see [`physical_core_representatives`]):
+/// when the thread count equals the physical core count, each
+/// worker is pinned to one physical core; otherwise `None`
+/// (the Phase 12-0 sweep found pinning useless at other counts).
 pub struct CpuEngine {
     threads: usize,
     a_mode: AMode,
     fused: bool,
+    affinity: Option<Vec<usize>>,
 }
 
 impl CpuEngine {
@@ -138,10 +143,13 @@ impl CpuEngine {
             AMode::Simd if !simd_usable() => AMode::Scalar,
             m => m,
         };
+        let threads = threads.max(1);
+        let affinity = physical_core_representatives().filter(|reps| reps.len() == threads);
         CpuEngine {
-            threads: threads.max(1),
+            threads,
             a_mode,
             fused: std::env::var("TRIP_CPU_A_LEGACY").ok().as_deref() != Some("1"),
+            affinity,
         }
     }
 
@@ -152,25 +160,258 @@ impl CpuEngine {
     pub fn a_mode(&self) -> AMode {
         self.a_mode
     }
+
+    /// The logical CPUs the workers are pinned to (one per
+    /// physical core), when pinning is active for this engine.
+    pub fn affinity(&self) -> Option<&[usize]> {
+        self.affinity.as_deref()
+    }
 }
 
 /// Default worker count: the machine's PHYSICAL core count
-/// (2 on the Mint notebook, 4 on muse-node), falling back to
-/// `available_parallelism` (logical count) where the physical
-/// count cannot be determined. On Linux the physical count is
-/// read from /proc/cpuinfo ("cpu cores" × distinct physical ids,
-/// x86 style); ARM cpuinfo has neither field, and there the
-/// logical count IS the physical count.
+/// (2 on the Mint notebook, 4 on muse-node, 8 on ykdesk's
+/// 5700X), falling back to `available_parallelism` (logical
+/// count) where the physical count cannot be determined. On
+/// Linux the physical count is read from /proc/cpuinfo
+/// ("cpu cores" × distinct physical ids, x86 style); ARM
+/// cpuinfo has neither field, and there the logical count IS
+/// the physical count. On Windows it comes from
+/// `GetLogicalProcessorInformationEx` (Phase 12-1-lite; before
+/// that, Windows fell back to the logical count, which also
+/// collapsed `bench_cpu`'s thread sweep to a single entry).
 pub fn default_threads() -> usize {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(n) = linux_physical_cores() {
-            return n.max(1);
-        }
+    if let Some(n) = physical_core_count() {
+        return n.max(1);
     }
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
+}
+
+/// Physical core count where the platform exposes it.
+pub fn physical_core_count() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_physical_cores()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_topology().map(|t| t.cores)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// One logical CPU per physical core (the first SMT sibling of
+/// each core), sorted — the pinning targets for the
+/// Phase 12-1-lite conditional affinity. `None` where the
+/// topology cannot be determined, or (Windows) where the
+/// cores span multiple processor groups: `SetThreadAffinityMask`
+/// can only pin inside the thread's own group, so multi-group
+/// machines are left to the scheduler. Linux: parsed from
+/// /proc/cpuinfo ("physical id" + "core id" per processor);
+/// ARM cpuinfo lacks those fields and yields `None`.
+pub fn physical_core_representatives() -> Option<Vec<usize>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_core_representatives()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_topology().and_then(|t| t.representatives)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Pin the calling thread to logical CPU `cpu` (best effort;
+/// failures are ignored — pinning is an optimisation, never a
+/// correctness requirement).
+#[cfg(target_os = "windows")]
+fn pin_current_thread(cpu: usize) {
+    if cpu >= 64 {
+        return;
+    }
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
+    }
+    // SAFETY: GetCurrentThread's pseudo-handle is valid for
+    // SetThreadAffinityMask; the mask is a single bit inside
+    // group 0 (representatives are only produced then).
+    unsafe {
+        SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu);
+    }
+}
+
+/// Pin the calling thread to logical CPU `cpu` (Linux version).
+#[cfg(target_os = "linux")]
+fn pin_current_thread(cpu: usize) {
+    #[repr(C)]
+    struct CpuSet {
+        bits: [u64; 16],
+    }
+    extern "C" {
+        fn sched_setaffinity(pid: i32, size: usize, set: *const CpuSet) -> i32;
+    }
+    let mut set = CpuSet { bits: [0; 16] };
+    set.bits[cpu / 64] |= 1u64 << (cpu % 64);
+    // SAFETY: `set` is a valid 128-byte cpu_set_t for the
+    // duration of the call; pid 0 = the calling thread.
+    unsafe {
+        sched_setaffinity(0, std::mem::size_of::<CpuSet>(), &set);
+    }
+}
+
+/// Pin the calling thread (no-op platform stub).
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn pin_current_thread(_cpu: usize) {}
+
+#[cfg(target_os = "windows")]
+struct WindowsTopology {
+    cores: usize,
+    representatives: Option<Vec<usize>>,
+}
+
+/// Physical-core topology from
+/// `GetLogicalProcessorInformationEx(RelationProcessorCore)`,
+/// parsed out of the raw byte buffer (the returned structures
+/// are variable-length, so field offsets are read manually:
+/// entry = Relationship u32 @0, Size u32 @4, then
+/// PROCESSOR_RELATIONSHIP { Flags @8, EfficiencyClass @9,
+/// Reserved[20] @10, GroupCount u16 @30, GroupMask @32 },
+/// GROUP_AFFINITY { Mask u64 @0, Group u16 @8, size 16 }).
+#[cfg(target_os = "windows")]
+fn windows_topology() -> Option<WindowsTopology> {
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    // SAFETY: the two-call sizing idiom from the API docs; the
+    // buffer is only read within the length the second call
+    // reports, and every field read is bounds-checked below.
+    unsafe {
+        let mut len: u32 = 0;
+        GetLogicalProcessorInformationEx(
+            RELATION_PROCESSOR_CORE,
+            std::ptr::null_mut(),
+            &mut len,
+        );
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        if GetLogicalProcessorInformationEx(
+            RELATION_PROCESSOR_CORE,
+            buf.as_mut_ptr(),
+            &mut len,
+        ) == 0
+        {
+            return None;
+        }
+        let total = (len as usize).min(buf.len());
+        let rd16 = |o: usize| -> Option<u16> {
+            buf.get(o..o + 2)
+                .map(|s| u16::from_ne_bytes(s.try_into().unwrap()))
+        };
+        let rd32 = |o: usize| -> Option<u32> {
+            buf.get(o..o + 4)
+                .map(|s| u32::from_ne_bytes(s.try_into().unwrap()))
+        };
+        let rd64 = |o: usize| -> Option<u64> {
+            buf.get(o..o + 8)
+                .map(|s| u64::from_ne_bytes(s.try_into().unwrap()))
+        };
+        let mut cores = 0usize;
+        let mut reps: Vec<(u16, usize)> = Vec::new();
+        let mut off = 0usize;
+        while off + 8 <= total {
+            let rel = rd32(off)?;
+            let size = rd32(off + 4)? as usize;
+            if size < 8 || off + size > total {
+                break;
+            }
+            if rel == RELATION_PROCESSOR_CORE {
+                cores += 1;
+                let group_count = rd16(off + 30).unwrap_or(0) as usize;
+                for g in 0..group_count {
+                    let e = off + 32 + g * 16;
+                    let mask = rd64(e).unwrap_or(0);
+                    let group = rd16(e + 8).unwrap_or(0);
+                    if mask != 0 {
+                        reps.push((group, mask.trailing_zeros() as usize));
+                    }
+                }
+            }
+            off += size;
+        }
+        if cores == 0 {
+            return None;
+        }
+        // Representatives are usable for pinning only when
+        // every core sits in processor group 0.
+        let representatives = if reps.len() == cores && reps.iter().all(|&(g, _)| g == 0) {
+            let mut v: Vec<usize> = reps.iter().map(|&(_, b)| b).collect();
+            v.sort_unstable();
+            v.dedup();
+            if v.len() == cores {
+                Some(v)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some(WindowsTopology {
+            cores,
+            representatives,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_core_representatives() -> Option<Vec<usize>> {
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    // (physical id, core id) -> lowest processor number.
+    let mut map: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    for block in text.split("\n\n") {
+        let (mut proc, mut phys, mut core) = (None, None, None);
+        for line in block.lines() {
+            let mut parts = line.splitn(2, ':');
+            let (Some(key), Some(value)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            match key.trim() {
+                "processor" => proc = value.trim().parse().ok(),
+                "physical id" => phys = Some(value.trim().to_string()),
+                "core id" => core = Some(value.trim().to_string()),
+                _ => {}
+            }
+        }
+        match (proc, phys, core) {
+            (Some(p), Some(ph), Some(c)) => {
+                let e = map.entry((ph, c)).or_insert(p);
+                *e = (*e).min(p);
+            }
+            (None, None, None) => continue, // trailing empty block
+            _ => return None,               // partial topology: give up
+        }
+    }
+    if map.is_empty() {
+        return None;
+    }
+    let mut v: Vec<usize> = map.into_values().collect();
+    v.sort_unstable();
+    Some(v)
 }
 
 #[cfg(target_os = "linux")]
@@ -337,8 +578,10 @@ fn search_a_range(
 
 /// Split `[0, n)` into `threads` contiguous parts and run `f`
 /// over each on its own scoped thread, concatenating the results
-/// in range order.
-fn parallel<F>(n: usize, threads: usize, f: F) -> Vec<(u64, u32)>
+/// in range order. When `affinity` is present, worker `t` first
+/// pins itself to logical CPU `affinity[t]` (Phase 12-1-lite;
+/// see [`CpuEngine::affinity`]).
+fn parallel<F>(n: usize, threads: usize, affinity: Option<&[usize]>, f: F) -> Vec<(u64, u32)>
 where
     F: Fn(u64, usize) -> Vec<(u64, u32)> + Sync,
 {
@@ -359,8 +602,15 @@ where
     let f = &f;
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranges.len());
-        for (off, count) in ranges {
-            handles.push(scope.spawn(move || f(off as u64, count)));
+        for (t, (off, count)) in ranges.into_iter().enumerate() {
+            handles.push(scope.spawn(move || {
+                if let Some(reps) = affinity {
+                    if let Some(&cpu) = reps.get(t) {
+                        pin_current_thread(cpu);
+                    }
+                }
+                f(off as u64, count)
+            }));
         }
         for h in handles {
             out.extend(h.join().expect("CPU search worker panicked"));
@@ -379,7 +629,7 @@ impl ChunkBackend for CpuEngine {
         compiled: &[CompiledPattern],
     ) -> Result<(Vec<(u64, u32)>, u32, Duration), BoxErr> {
         let t0 = Instant::now();
-        let hits = parallel(n, self.threads, |off, count| {
+        let hits = parallel(n, self.threads, self.affinity.as_deref(), |off, count| {
             search_b_range(start + off, count, key_len as usize, compiled)
         });
         let total = hits.len() as u32;
@@ -405,7 +655,7 @@ impl ChunkBackend for CpuEngine {
         } else {
             None
         };
-        let hits = parallel(n, self.threads, move |off, count| {
+        let hits = parallel(n, self.threads, self.affinity.as_deref(), move |off, count| {
             search_a_range(start + off, count, compiled, mode, fused, prefilter.as_ref())
         });
         let total = hits.len() as u32;
@@ -414,8 +664,8 @@ impl ChunkBackend for CpuEngine {
 }
 
 /// `bench-cpu` mode: measure both schemes through the session's
-/// backend interface at the default thread count and at the
-/// logical CPU count. Each run probes with 2^20 counters, then
+/// backend interface at the default thread count (the physical
+/// core count) and at the logical CPU count. Each run probes with 2^20 counters, then
 /// scales the range to target ~3 s (bounded to [2^20, 2^27]).
 /// Scheme A is measured twice per thread count (Phase 7): once
 /// with the dispatched DES batch and once with the scalar batch
@@ -430,10 +680,18 @@ pub fn bench_cpu() -> Result<(), BoxErr> {
         thread_counts.push(logical);
     }
     println!(
-        "BENCH_CPU_INFO simd_usable={} simd_lanes={} dispatched_a={}",
+        "BENCH_CPU_INFO simd_usable={} simd_lanes={} dispatched_a={} physical_cores={} affinity_default={}",
         simd_usable(),
         SIMD_LANES,
-        AMode::resolved().label()
+        AMode::resolved().label(),
+        physical_core_count()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+        if CpuEngine::new(thread_counts[0]).affinity().is_some() {
+            "on"
+        } else {
+            "off"
+        }
     );
     let pat_b = compile_all(&["^SHUN".to_string()], SchemeKind::B)
         .map_err(|e| format!("pattern error: {}", e))?;
@@ -941,11 +1199,13 @@ mod tests {
                     threads: 3,
                     a_mode: mode,
                     fused: false,
+                    affinity: None,
                 };
                 let fused_e = CpuEngine {
                     threads: 3,
                     a_mode: mode,
                     fused: true,
+                    affinity: None,
                 };
                 let (h_legacy, _, _) =
                     legacy.search_a_multi(start, n, &flat, &pats).unwrap();
@@ -958,6 +1218,42 @@ mod tests {
                     start,
                     n
                 );
+            }
+        }
+    }
+
+    /// Phase 12-1-lite topology helpers: whatever the platform
+    /// reports must be internally consistent (representatives
+    /// are one distinct in-range logical CPU per physical core),
+    /// and pinning must engage exactly at the physical count.
+    /// Written defensively: on machines whose topology cannot
+    /// be determined the assertions are vacuous.
+    #[test]
+    fn topology_helpers_are_consistent() {
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if let Some(n) = physical_core_count() {
+            assert!(n >= 1 && n <= logical, "physical {} vs logical {}", n, logical);
+            assert_eq!(default_threads(), n);
+        } else {
+            assert_eq!(default_threads(), logical);
+        }
+        if let (Some(n), Some(reps)) = (physical_core_count(), physical_core_representatives()) {
+            assert_eq!(reps.len(), n, "one representative per physical core");
+            for w in reps.windows(2) {
+                assert!(w[0] < w[1], "representatives sorted and distinct: {:?}", reps);
+            }
+            assert!(reps.iter().all(|&c| c < logical), "reps in range: {:?}", reps);
+            // Pinning engages at exactly the physical count...
+            let pinned = CpuEngine::new(n);
+            assert_eq!(pinned.affinity(), Some(reps.as_slice()));
+            // ...and not at any other count.
+            if n + 1 <= 2 * logical {
+                assert_eq!(CpuEngine::new(n + 1).affinity(), None);
+            }
+            if n > 1 {
+                assert_eq!(CpuEngine::new(n - 1).affinity(), None);
             }
         }
     }

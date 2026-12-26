@@ -62,10 +62,12 @@ GUI からは GPU（OpenCL）と CPU の両エンジンで探索できる（Phas
 エンジンはセッションに記録され、再開時は記録と同じエンジンが必要
 （スレッド数は変更可）。
 
-※ リリースビルドは CPU 方式A の SIMD 経路を実効化するため
-`RUSTFLAGS="-C target-feature=+avx2"` を付けて行う。生成される
-バイナリは **AVX2 対応 CPU が必要**（フラグなしでもビルドできるが、
-その場合 CPU 方式A はスカラ経路の速度になる）。
+※ Windows リリースビルドは `.cargo/config.toml` で
+`target-cpu=znver3` に固定されている（Phase 12-1-lite:
+Phase 12-0 の A/B で +avx2 のみより方式A +3.6% / 方式B +2.6%）。
+追加の RUSTFLAGS は不要で、生成されるバイナリは **AVX2 級の
+CPU が必要**（最適化対象は Zen 3）。この指定は Windows/MSVC
+ターゲット専用で、Linux ビルドには影響しない。
 
 ※ アイコン画像（`app/src-tauri/icons/`）は本リポジトリに含めていない。ビルド前に任意の PNG から `cargo tauri icon` で生成すること。
 

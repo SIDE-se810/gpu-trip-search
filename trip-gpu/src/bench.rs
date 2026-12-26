@@ -202,7 +202,9 @@ mod tests {
         assert_eq!(gpu_bench_chunk(12), 1 << 28);
         assert_eq!(gpu_bench_chunk(10), 1 << 26);
         assert_eq!(cpu_bench_chunk(12), 1 << 22);
-        assert_eq!(cpu_bench_chunk(10), 1 << 21);
+        // Phase 12-1-lite: the scheme A CPU default grew to
+        // 2^25 (Phase 12-0 chunk-cost measurement).
+        assert_eq!(cpu_bench_chunk(10), 1 << 25);
     }
 
     #[test]
