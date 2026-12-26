@@ -6,6 +6,7 @@
 //! the exact same code as the `trip-gpu` CLI. The binary keeps
 //! only the verify/bench/self-test mode functions.
 
+pub mod bench;
 pub mod cpu_engine;
 pub mod session;
 

@@ -50,6 +50,33 @@ pub const CHARSET_NAME: &str = "alnum62";
 
 type BoxErr = Box<dyn std::error::Error>;
 
+/// Which search backend a session runs under (Phase 11).
+/// Recorded in status.txt; see the [`ChunkBackend`] docs for
+/// the resume semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineKind {
+    Gpu,
+    Cpu,
+}
+
+impl EngineKind {
+    /// The status.txt / CLI spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EngineKind::Gpu => "gpu",
+            EngineKind::Cpu => "cpu",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<EngineKind> {
+        match s.trim() {
+            "gpu" => Some(EngineKind::Gpu),
+            "cpu" => Some(EngineKind::Cpu),
+            _ => None,
+        }
+    }
+}
+
 fn err<T>(msg: impl Into<String>) -> Result<T, BoxErr> {
     let s: String = msg.into();
     Err(s.into())
@@ -66,10 +93,17 @@ fn err<T>(msg: impl Into<String>) -> Result<T, BoxErr> {
 /// - [`crate::cpu_engine::CpuEngine`] — the native CPU engine
 ///   (Phase 6: bitslice DES + multithreaded SHA-1).
 ///
-/// The engine choice is a runtime property only: it is NOT part
-/// of the session config, so a session started under one engine
-/// can be resumed under the other (the Phase 5 cross-machine
-/// resume already relied on the same separation for devices).
+/// The engine choice started out as a runtime property only
+/// (Phase 6), but since Phase 11 it is recorded in status.txt
+/// (`engine: gpu|cpu`) and [`Session::resume`] refuses a
+/// mismatched engine when a record exists — the GUI exposes the
+/// engine as a user-visible search setting, so silently mixing
+/// engines inside one session directory would be a footgun.
+/// Sessions written before Phase 11 carry no engine record and
+/// may still be resumed under either engine (the Phase 5
+/// cross-machine resume relied on that separation for devices).
+/// The CPU thread count is recorded for information only and
+/// may differ on resume.
 ///
 /// Return contract (same as the Phase 4a kernel methods):
 /// `(hits, total_reported, wall_time)` where `hits` are
@@ -274,6 +308,12 @@ pub struct SearchConfig {
     /// Test hook: stop cleanly (with checkpoint) after this many
     /// chunks in this run segment.
     pub stop_after_chunks: Option<u64>,
+    /// Backend the session runs under (Phase 11). Recorded in
+    /// status.txt and enforced on resume when a record exists.
+    pub engine: EngineKind,
+    /// CPU worker count when `engine` is Cpu. Informational
+    /// (recorded in status.txt); may differ on resume.
+    pub cpu_threads: Option<usize>,
 }
 
 impl SearchConfig {
@@ -348,6 +388,11 @@ pub struct SessionInfo {
     pub elapsed_secs: f64,
     pub state: String,
     pub resumable: bool,
+    /// Engine recorded in status.txt (Phase 11); `None` for
+    /// legacy sessions written before the record existed.
+    pub engine: Option<String>,
+    /// CPU thread count recorded in status.txt, when present.
+    pub cpu_threads: Option<usize>,
 }
 
 pub struct Session {
@@ -363,6 +408,8 @@ pub struct Session {
     end: u64,
     chunk_size: u64,
     stop_after_chunks: Option<u64>,
+    engine: EngineKind,
+    cpu_threads: Option<usize>,
     next_counter: u64,
     total_trials: u64,
     total_hits: u64,
@@ -402,6 +449,8 @@ impl Session {
                 cfg.chunk_size
             },
             stop_after_chunks: cfg.stop_after_chunks,
+            engine: cfg.engine,
+            cpu_threads: cfg.cpu_threads,
             next_counter: cfg.start,
             total_trials: 0,
             total_hits: 0,
@@ -458,6 +507,8 @@ impl Session {
         charset_override: Option<String>,
         chunk_size: u64,
         stop_after_chunks: Option<u64>,
+        engine_req: Option<EngineKind>,
+        cpu_threads: Option<usize>,
     ) -> Result<Session, BoxErr> {
         let target_text = fs::read_to_string(dir.join("target.txt"))?;
         let patterns = parse_target_text(&target_text);
@@ -526,6 +577,27 @@ impl Session {
         }
         // start / end come from status.txt (the full-config snapshot).
         let status = fs::read_to_string(dir.join("status.txt"))?;
+        // Engine (Phase 11): recorded in status.txt by Phase 11+
+        // sessions. A recorded engine is binding — resuming under
+        // the other engine is refused like any other config
+        // mismatch. Legacy sessions have no record and accept
+        // either engine; they adopt the resuming engine from this
+        // run on. The CPU thread count is informational only and
+        // may change between runs.
+        let recorded_engine =
+            status_str(&status, "engine").and_then(|s| EngineKind::parse(&s));
+        if let (Some(rec), Some(want)) = (recorded_engine, engine_req) {
+            if rec != want {
+                return err(format!(
+                    "resume mismatch: engine '{}' conflicts with the session engine '{}' \
+                     (resume with the engine recorded in status.txt)",
+                    want.as_str(),
+                    rec.as_str()
+                ));
+            }
+        }
+        let engine = engine_req.or(recorded_engine).unwrap_or(EngineKind::Gpu);
+        let recorded_threads = status_u64(&status, "cpu_threads").map(|v| v as usize);
         let start = status_u64(&status, "start_counter")
             .ok_or("status.txt is missing start_counter")?;
         let end = status_u64(&status, "end_counter").unwrap_or(u64::MAX);
@@ -546,6 +618,12 @@ impl Session {
             end,
             chunk_size,
             stop_after_chunks,
+            engine,
+            cpu_threads: if engine == EngineKind::Cpu {
+                cpu_threads.or(recorded_threads)
+            } else {
+                None
+            },
         };
         validate_config(&cfg)?;
         let compiled = compile_all(&cfg.patterns, scheme)
@@ -558,6 +636,9 @@ impl Session {
         Ok(session)
     }
 
+    pub fn engine(&self) -> EngineKind {
+        self.engine
+    }
     pub fn next_counter(&self) -> u64 {
         self.next_counter
     }
@@ -683,6 +764,10 @@ impl Session {
             f64::NAN
         };
         let previews: Vec<String> = self.compiled.iter().map(|c| c.preview()).collect();
+        let engine_lines = match (self.engine, self.cpu_threads) {
+            (EngineKind::Cpu, Some(t)) => format!("engine: cpu\ncpu_threads: {}\n", t),
+            (e, _) => format!("engine: {}\n", e.as_str()),
+        };
         let text = format!(
             "GPU trip search session\n\
              state: {state}\n\
@@ -692,6 +777,7 @@ impl Session {
              previews: {previews}\n\
              pattern_hash: {hash}\n\
              charset: {charset}\n\
+             {engine_lines}\
              key_length: {key_len}\n\
              start_counter: {start}\n\
              end_counter: {end}\n\
@@ -1003,6 +1089,8 @@ pub fn session_info(dir: &Path) -> Result<SessionInfo, BoxErr> {
         elapsed_secs: cp.elapsed_secs,
         state,
         resumable,
+        engine: status_str(&status, "engine"),
+        cpu_threads: status_u64(&status, "cpu_threads").map(|v| v as usize),
     })
 }
 
@@ -1138,7 +1226,7 @@ fn parse_cli(args: &[String]) -> Result<CliArgs, BoxErr> {
 /// pick one: small enough that checkpoints and Ctrl-C stay
 /// responsive at CPU speeds (the GPU defaults in
 /// [`SearchConfig::default_chunk`] are 2^28 / 2^26).
-fn cpu_default_chunk(digits: u32) -> u64 {
+pub fn cpu_default_chunk(digits: u32) -> u64 {
     if digits == 10 {
         1 << 21
     } else {
@@ -1163,7 +1251,8 @@ pub fn run_cli_dispatch() -> GpuResult<()> {
         .clone()
         .or_else(|| std::env::var("TRIP_ENGINE").ok())
         .unwrap_or_else(|| "opencl".to_string());
-    let backend: Box<dyn ChunkBackend> = match engine.as_str() {
+    let mut cpu_threads: Option<usize> = None;
+    let (backend, kind): (Box<dyn ChunkBackend>, EngineKind) = match engine.as_str() {
         "cpu" => {
             let threads = cli
                 .threads
@@ -1174,13 +1263,17 @@ pub fn run_cli_dispatch() -> GpuResult<()> {
                 })
                 .unwrap_or_else(crate::cpu_engine::default_threads);
             println!("ENGINE cpu threads={}", threads);
-            Box::new(crate::cpu_engine::CpuEngine::new(threads))
+            cpu_threads = Some(threads);
+            (
+                Box::new(crate::cpu_engine::CpuEngine::new(threads)),
+                EngineKind::Cpu,
+            )
         }
         "opencl" => {
             let pref = std::env::var("TRIP_DEVICE").ok();
             let (gpu, device_name) = crate::Gpu::new_select(pref.as_deref())?;
             println!("ENGINE opencl device={}", device_name);
-            Box::new(gpu)
+            (Box::new(gpu), EngineKind::Gpu)
         }
         other => {
             return err(format!(
@@ -1189,10 +1282,16 @@ pub fn run_cli_dispatch() -> GpuResult<()> {
             ))
         }
     };
-    run_cli_with(&cli, &*backend, engine == "cpu")
+    run_cli_with(&cli, &*backend, kind, cpu_threads)
 }
 
-fn run_cli_with(cli: &CliArgs, backend: &dyn ChunkBackend, is_cpu: bool) -> GpuResult<()> {
+fn run_cli_with(
+    cli: &CliArgs,
+    backend: &dyn ChunkBackend,
+    kind: EngineKind,
+    cpu_threads: Option<usize>,
+) -> GpuResult<()> {
+    let is_cpu = kind == EngineKind::Cpu;
     if let Some(b) = &cli.board {
         if b != BOARD_5CH {
             return err(format!("board '{}' is not supported (only 5ch)", b));
@@ -1233,6 +1332,8 @@ fn run_cli_with(cli: &CliArgs, backend: &dyn ChunkBackend, is_cpu: bool) -> GpuR
             cli.charset.clone(),
             chunk_size,
             cli.stop_after_chunks,
+            Some(kind),
+            cpu_threads,
         )?;
         println!(
             "RESUME dir={} next={} trials={} hits={}",
@@ -1277,6 +1378,8 @@ fn run_cli_with(cli: &CliArgs, backend: &dyn ChunkBackend, is_cpu: bool) -> GpuR
             cli.chunk_size
         },
         stop_after_chunks: cli.stop_after_chunks,
+        engine: kind,
+        cpu_threads: if is_cpu { cpu_threads } else { None },
     };
     // Show the compiled interpretation before burning compute time.
     let compiled = compile_all(&cfg.patterns, cfg.scheme())
@@ -1416,11 +1519,12 @@ fn run_session(
 
 fn resume_session(
     backend: &dyn ChunkBackend,
+    engine: EngineKind,
     dir: &Path,
     chunk_size: u64,
 ) -> Result<(RunEnd, u64), BoxErr> {
     let stop = AtomicBool::new(false);
-    let mut s = Session::resume(dir, None, None, None, None, chunk_size, None)?;
+    let mut s = Session::resume(dir, None, None, None, None, chunk_size, None, Some(engine), None)?;
     s.verbose = false;
     let end = s.run(backend, &stop)?;
     Ok((end, s.next_counter()))
@@ -1431,16 +1535,20 @@ fn resume_session(
 /// the scheme B ^SHUN oracle session directory (for later
 /// inspection).
 pub fn test_session(gpu: &crate::Gpu, oracle_dir: Option<PathBuf>) -> GpuResult<()> {
-    test_session_impl(gpu, oracle_dir)
+    test_session_impl(gpu, EngineKind::Gpu, oracle_dir)
 }
 
 /// The same suite against the native CPU backend (Phase 6).
 pub fn test_session_cpu(threads: usize) -> GpuResult<()> {
     let engine = crate::cpu_engine::CpuEngine::new(threads);
-    test_session_impl(&engine, None)
+    test_session_impl(&engine, EngineKind::Cpu, None)
 }
 
-fn test_session_impl(backend: &dyn ChunkBackend, oracle_dir: Option<PathBuf>) -> GpuResult<()> {
+fn test_session_impl(
+    backend: &dyn ChunkBackend,
+    kind: EngineKind,
+    oracle_dir: Option<PathBuf>,
+) -> GpuResult<()> {
     // --- Scheme B resume equivalence: ^SHU over 0..20,000,000 ---
     let chunk = 1_048_576u64;
     let cfg_b = SearchConfig {
@@ -1452,6 +1560,8 @@ fn test_session_impl(backend: &dyn ChunkBackend, oracle_dir: Option<PathBuf>) ->
         end: 20_000_000,
         chunk_size: chunk,
         stop_after_chunks: None,
+        engine: kind,
+        cpu_threads: None,
     };
     let d1 = fresh_dir("b-full");
     let (end1, next1, _) = run_session(backend, &d1, &cfg_b)?;
@@ -1466,7 +1576,7 @@ fn test_session_impl(backend: &dyn ChunkBackend, oracle_dir: Option<PathBuf>) ->
     let (end2, next2, _) = run_session(backend, &d2, &cfg_b2)?;
     assert_eq!(end2, RunEnd::Interrupted);
     assert_eq!(next2, 5 * chunk);
-    let (end3, next3) = resume_session(backend, &d2, chunk)?;
+    let (end3, next3) = resume_session(backend, kind, &d2, chunk)?;
     assert_eq!(end3, RunEnd::Completed);
     assert_eq!(next3, 20_000_000);
     let h2 = read_hit_rows(&d2);
@@ -1492,6 +1602,8 @@ fn test_session_impl(backend: &dyn ChunkBackend, oracle_dir: Option<PathBuf>) ->
         end: 2_000_000,
         chunk_size: chunk_a,
         stop_after_chunks: None,
+        engine: kind,
+        cpu_threads: None,
     };
     let da1 = fresh_dir("a-full");
     let (enda1, nexta1, _) = run_session(backend, &da1, &cfg_a)?;
@@ -1504,7 +1616,7 @@ fn test_session_impl(backend: &dyn ChunkBackend, oracle_dir: Option<PathBuf>) ->
     let (enda2, nexta2, _) = run_session(backend, &da2, &cfg_a2)?;
     assert_eq!(enda2, RunEnd::Interrupted);
     assert_eq!(nexta2, 3 * chunk_a);
-    let (enda3, nexta3) = resume_session(backend, &da2, chunk_a)?;
+    let (enda3, nexta3) = resume_session(backend, kind, &da2, chunk_a)?;
     assert_eq!(enda3, RunEnd::Completed);
     assert_eq!(nexta3, 2_000_000);
     let ha2 = read_hit_rows(&da2);
@@ -1528,10 +1640,23 @@ fn test_session_impl(backend: &dyn ChunkBackend, oracle_dir: Option<PathBuf>) ->
         None,
         0,
         None,
+        None,
+        None,
     );
     match mismatch {
         Ok(_) => return err("resume with different patterns was NOT refused"),
         Err(e) => println!("RESUME_MISMATCH_OK ({})", e),
+    }
+
+    // --- Engine mismatch must be refused (Phase 11) ---
+    let other = match kind {
+        EngineKind::Gpu => EngineKind::Cpu,
+        EngineKind::Cpu => EngineKind::Gpu,
+    };
+    let engine_mismatch = Session::resume(&d1, None, None, None, None, 0, None, Some(other), None);
+    match engine_mismatch {
+        Ok(_) => return err("resume with a different engine was NOT refused"),
+        Err(e) => println!("ENGINE_MISMATCH_OK ({})", e),
     }
 
     // --- Oracle B: ^SHUN from 0 must find the Phase 2 hit ---
@@ -1548,6 +1673,8 @@ fn test_session_impl(backend: &dyn ChunkBackend, oracle_dir: Option<PathBuf>) ->
         end: 30_000_000,
         chunk_size: 0,
         stop_after_chunks: None,
+        engine: kind,
+        cpu_threads: None,
     };
     let (endo, _, _) = run_session(backend, &dob, &cfg_ob)?;
     assert_eq!(endo, RunEnd::Completed);
@@ -1576,6 +1703,8 @@ fn test_session_impl(backend: &dyn ChunkBackend, oracle_dir: Option<PathBuf>) ->
         end: 8_000_000,
         chunk_size: 0,
         stop_after_chunks: None,
+        engine: kind,
+        cpu_threads: None,
     };
     let (endoa, _, _) = run_session(backend, &doa, &cfg_oa)?;
     assert_eq!(endoa, RunEnd::Completed);
@@ -1614,6 +1743,93 @@ mod tests {
         assert_eq!(Checkpoint::from_csv(&line), Some(cp));
         assert_eq!(Checkpoint::from_csv("2026-12-25T12:00:00Z,5ch,B"), None);
         assert_eq!(Checkpoint::from_csv("garbage"), None);
+    }
+
+    #[test]
+    fn engine_recorded_and_enforced_on_resume() {
+        let dir = std::env::temp_dir().join(format!(
+            "trip-engine-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = SearchConfig {
+            digits: 10,
+            patterns: vec!["^SHU".to_string()],
+            charset_name: CHARSET_NAME.to_string(),
+            key_len: 8,
+            start: 0,
+            end: 1000,
+            chunk_size: 0,
+            stop_after_chunks: None,
+            engine: EngineKind::Cpu,
+            cpu_threads: Some(8),
+        };
+        let s = Session::create(&dir, &cfg).unwrap();
+        assert_eq!(s.engine(), EngineKind::Cpu);
+        drop(s);
+        let status = fs::read_to_string(dir.join("status.txt")).unwrap();
+        assert!(status.contains("engine: cpu"), "status.txt: {}", status);
+        assert!(status.contains("cpu_threads: 8"), "status.txt: {}", status);
+        let info = session_info(&dir).unwrap();
+        assert_eq!(info.engine.as_deref(), Some("cpu"));
+        assert_eq!(info.cpu_threads, Some(8));
+        // The other engine is refused with a clear mismatch error.
+        let bad = Session::resume(
+            &dir,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+            Some(EngineKind::Gpu),
+            None,
+        );
+        match bad {
+            Ok(_) => panic!("CPU session resumed under GPU was NOT refused"),
+            Err(e) => assert!(
+                e.to_string().contains("engine"),
+                "error should name the engine: {}",
+                e
+            ),
+        }
+        // Same engine resumes; the thread count may differ.
+        let s2 = Session::resume(
+            &dir,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+            Some(EngineKind::Cpu),
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(s2.engine(), EngineKind::Cpu);
+        drop(s2);
+        // Legacy session (no engine record): either engine may
+        // resume, and session_info reports no engine.
+        let stripped: Vec<&str> = status
+            .lines()
+            .filter(|l| !l.starts_with("engine:") && !l.starts_with("cpu_threads:"))
+            .collect();
+        fs::write(dir.join("status.txt"), stripped.join("\n")).unwrap();
+        let info2 = session_info(&dir).unwrap();
+        assert_eq!(info2.engine, None);
+        assert!(Session::resume(
+            &dir,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+            Some(EngineKind::Gpu),
+            None
+        )
+        .is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

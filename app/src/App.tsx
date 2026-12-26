@@ -61,7 +61,41 @@ type SessionInfo = {
   elapsedSecs: number;
   state: string;
   resumable: boolean;
+  engine: string | null;
+  cpuThreads: number | null;
   hits: Hit[];
+};
+
+type BenchProgress = {
+  engine: string;
+  label: string;
+  digits: number;
+  counters: number;
+  elapsedSecs: number;
+  rate: number;
+};
+
+type BenchResult = {
+  engine: string;
+  label: string;
+  digits: number;
+  counters: number;
+  elapsedSecs: number;
+  avgSpeed: number;
+  hits: number;
+  cancelled: boolean;
+};
+
+type BenchFinished = {
+  results: BenchResult[];
+  cancelled: boolean;
+  error: string | null;
+};
+
+type BenchRun = {
+  at: string;
+  results: BenchResult[];
+  cancelled: boolean;
 };
 
 type StatusKind = "idle" | "running" | "stopping" | "resumable" | "completed" | "error";
@@ -112,6 +146,8 @@ const BOARDS = [
 
 export default function App() {
   const [digits, setDigits] = useState<10 | 12>(12);
+  const [engine, setEngine] = useState<"gpu" | "cpu">("gpu");
+  const [threads, setThreads] = useState(8);
   const [rows, setRows] = useState<string[]>(["^SHUN"]);
   const [reports, setReports] = useState<Map<number, PatternReport>>(new Map());
   const [sessionDir, setSessionDir] = useState("");
@@ -125,6 +161,13 @@ export default function App() {
   const [info, setInfo] = useState<SessionInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
   const hitsEndRef = useRef<HTMLDivElement | null>(null);
+
+  // ---- benchmark mode ----
+  const [mode, setMode] = useState<"search" | "bench">("search");
+  const [benchRunning, setBenchRunning] = useState(false);
+  const [benchLive, setBenchLive] = useState<Map<string, BenchProgress>>(new Map());
+  const [benchHistory, setBenchHistory] = useState<BenchRun[]>([]);
+  const [benchError, setBenchError] = useState<string | null>(null);
 
   const activePatterns = useMemo(
     () => rows.map((r) => r.trim()).filter((r) => r.length > 0),
@@ -183,6 +226,35 @@ export default function App() {
         ),
       );
       unlistens.push(
+        await listen<BenchProgress>("bench_progress", (e) => {
+          setBenchLive((prev) => {
+            const m = new Map(prev);
+            m.set(`${e.payload.engine}:${e.payload.digits}`, e.payload);
+            return m;
+          });
+        }),
+      );
+      unlistens.push(
+        await listen<BenchFinished>("bench_finished", (e) => {
+          const f = e.payload;
+          setBenchRunning(false);
+          if (f.error) {
+            setBenchError(f.error);
+          } else if (f.results.length > 0) {
+            setBenchHistory((prev) =>
+              [
+                {
+                  at: new Date().toLocaleString("ja-JP"),
+                  results: f.results,
+                  cancelled: f.cancelled,
+                },
+                ...prev,
+              ].slice(0, 5),
+            );
+          }
+        }),
+      );
+      unlistens.push(
         await listen<Finished>("finished", (e) => {
           const f = e.payload;
           setRunning(false);
@@ -233,6 +305,8 @@ export default function App() {
           sessionDir,
           maxTrials: mt != null && isFinite(mt) && mt > 0 ? Math.floor(mt) : null,
           endCounter: null,
+          engine,
+          threads,
         },
       });
       setRunning(true);
@@ -241,7 +315,7 @@ export default function App() {
       setStatus("error");
       setErrorMsg(String(e));
     }
-  }, [digits, activePatterns, sessionDir, maxTrials]);
+  }, [digits, activePatterns, sessionDir, maxTrials, engine, threads]);
 
   const stop = useCallback(async () => {
     setStopping(true);
@@ -267,17 +341,36 @@ export default function App() {
     }
   }, [sessionDir]);
 
+  const startBench = useCallback(async () => {
+    setBenchError(null);
+    setBenchLive(new Map());
+    try {
+      await invoke("start_benchmark", { threads });
+      setBenchRunning(true);
+    } catch (e) {
+      setBenchError(String(e));
+    }
+  }, [threads]);
+
+  const stopBench = useCallback(async () => {
+    try {
+      await invoke<boolean>("stop_benchmark");
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   const resume = useCallback(async () => {
     setErrorMsg(null);
     try {
-      await invoke("resume_search", { sessionDir });
+      await invoke("resume_search", { sessionDir, engine, threads });
       setRunning(true);
       setStatus("running");
     } catch (e) {
       setStatus("error");
       setErrorMsg(String(e));
     }
-  }, [sessionDir]);
+  }, [sessionDir, engine, threads]);
 
   // ---- pattern row editing ----
   const setRow = (i: number, v: string) =>
@@ -318,8 +411,12 @@ export default function App() {
       : "キー空間全体に対する進捗（上限未設定）";
 
   const canStart =
-    !running && allValidated && !hasError && sessionDir.trim() !== "";
-  const canResume = !running && info?.resumable === true && sessionDir.trim() !== "";
+    !running && !benchRunning && allValidated && !hasError && sessionDir.trim() !== "";
+  const canResume =
+    !running &&
+    info?.resumable === true &&
+    sessionDir.trim() !== "" &&
+    (info?.engine == null || info.engine === engine);
 
   return (
     <div className="flex h-full">
@@ -368,6 +465,62 @@ export default function App() {
               </button>
             ))}
           </div>
+        </div>
+
+        <div className="rounded-2xl bg-card p-4 shadow">
+          <h2 className="mb-2 text-sm font-semibold text-sub">検索エンジン</h2>
+          <div className="flex overflow-hidden rounded-xl border border-line">
+            {(
+              [
+                ["gpu", "GPU"],
+                ["cpu", "CPU"],
+              ] as const
+            ).map(([e, label]) => (
+              <button
+                key={e}
+                disabled={running}
+                onClick={() => setEngine(e)}
+                className={`flex-1 px-3 py-2 text-sm font-semibold transition ${
+                  engine === e
+                    ? "bg-accent text-[#06222b]"
+                    : "bg-card2 text-sub hover:text-main"
+                } disabled:opacity-50`}
+              >
+                {label}
+                <span className="ml-1 text-xs font-normal">
+                  {e === "gpu" ? "OpenCL" : "ネイティブ"}
+                </span>
+              </button>
+            ))}
+          </div>
+          {engine === "cpu" && (
+            <div className="mt-3">
+              <label className="flex items-center justify-between text-xs text-sub">
+                スレッド数
+                <span className="font-mono text-sm text-main">{threads}</span>
+              </label>
+              <input
+                type="range"
+                min={1}
+                max={16}
+                step={1}
+                value={threads}
+                disabled={running}
+                onChange={(e) => setThreads(Number(e.target.value))}
+                className="mt-1 w-full accent-cyan-500"
+              />
+              <p className="mt-1 text-xs leading-relaxed text-sub">
+                方式Aは8スレッドで16スレッド時の約9割に達します（実測）。
+                再開時はセッションと異なるスレッド数でも構いません。
+              </p>
+            </div>
+          )}
+          {engine === "gpu" && (
+            <p className="mt-2 text-xs leading-relaxed text-sub">
+              GPU（OpenCL）で探索します。CPU
+              エンジンは方式Aで GPU の約2割の速度です。
+            </p>
+          )}
         </div>
 
         <div className="rounded-2xl bg-card p-4 shadow">
@@ -458,6 +611,21 @@ export default function App() {
                 </dd>
               </div>
               <div className="flex justify-between">
+                <dt className="text-sub">エンジン</dt>
+                <dd>
+                  {info.engine === "cpu"
+                    ? `CPU${info.cpuThreads ? `（${info.cpuThreads}スレッド）` : ""}`
+                    : info.engine === "gpu"
+                      ? "GPU"
+                      : "記録なし（旧セッション）"}
+                </dd>
+              </div>
+              {info.engine != null && info.engine !== engine && (
+                <p className="text-xs text-warn">
+                  選択中のエンジン（{engine.toUpperCase()}）と異なるため再開できません。エンジンを切り替えてください。
+                </p>
+              )}
+              <div className="flex justify-between">
                 <dt className="text-sub">パターン</dt>
                 <dd className="font-mono">{info.patterns.join(" ")}</dd>
               </div>
@@ -485,7 +653,32 @@ export default function App() {
           <span className={`rounded-full px-3 py-1 text-xs font-semibold ${statusPill.cls}`}>
             {statusPill.label}
           </span>
-          <span className="text-xs text-sub">RX 7800 XT / OpenCL / GPU専用</span>
+          <span className="text-xs text-sub">
+            {engine === "gpu"
+              ? "RX 7800 XT / OpenCL / GPU"
+              : `CPU / ${threads}スレッド`}
+          </span>
+          <div className="ml-auto flex overflow-hidden rounded-xl border border-line">
+            {(
+              [
+                ["search", "検索"],
+                ["bench", "ベンチマーク"],
+              ] as const
+            ).map(([m, label]) => (
+              <button
+                key={m}
+                disabled={running || benchRunning}
+                onClick={() => setMode(m)}
+                className={`px-3 py-1.5 text-sm font-semibold transition ${
+                  mode === m
+                    ? "bg-accent text-[#06222b]"
+                    : "bg-card2 text-sub hover:text-main"
+                } disabled:opacity-50`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {errorMsg && (
@@ -494,8 +687,142 @@ export default function App() {
           </div>
         )}
 
-        {/* speed + stats */}
-        <div className="grid grid-cols-3 gap-4">
+        {mode === "bench" ? (
+          <div className="flex flex-col gap-4">
+            <div className="rounded-2xl bg-card p-5 shadow">
+              <h2 className="text-sm font-semibold text-sub">ベンチマーク</h2>
+              <p className="mt-2 text-sm leading-relaxed">
+                方式B（12桁 SHA-1）と方式A（10桁 DES）を GPU と
+                CPU（選択中のスレッド数）で約3秒ずつ実測します。
+                ヒットの出ないパターンで計測するため、
+                セッションファイルへの記録はありません。
+              </p>
+              <div className="mt-3 flex gap-2">
+                <button
+                  onClick={startBench}
+                  disabled={benchRunning || running}
+                  className="rounded-xl bg-accent px-4 py-2 text-sm font-bold text-[#06222b] transition disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  ベンチマーク開始
+                </button>
+                <button
+                  onClick={stopBench}
+                  disabled={!benchRunning}
+                  className="rounded-xl bg-card2 px-4 py-2 text-sm font-semibold hover:bg-line/40 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  中止
+                </button>
+              </div>
+              {benchError && (
+                <p className="mt-2 text-sm text-danger">{benchError}</p>
+              )}
+            </div>
+
+            {(
+              [
+                ["gpu", "GPU"],
+                ["cpu", "CPU"],
+              ] as const
+            ).map(([eng, engLabel]) => {
+              const sectionLabel =
+                benchHistory[0]?.results.find((r) => r.engine === eng)
+                  ?.label ??
+                benchLive.get(`${eng}:12`)?.label ??
+                benchLive.get(`${eng}:10`)?.label ??
+                (eng === "cpu" ? `CPU（${threads}スレッド）` : "GPU");
+              return (
+                <div key={eng} className="flex flex-col gap-2">
+                  <h3 className="font-mono text-xs text-sub">
+                    {engLabel}: {sectionLabel}
+                  </h3>
+                  <div className="grid grid-cols-2 gap-4">
+                    {([12, 10] as const).map((d) => {
+                      const live = benchLive.get(`${eng}:${d}`);
+                      const last = benchHistory[0]?.results.find(
+                        (r) => r.engine === eng && r.digits === d,
+                      );
+                      return (
+                        <div key={d} className="rounded-2xl bg-card p-5 shadow">
+                          <p className="text-xs text-sub">
+                            方式{d === 12 ? "B" : "A"}（{d}桁{" "}
+                            {d === 12 ? "SHA-1" : "DES"}）
+                            {benchRunning && live
+                              ? "・計測中"
+                              : benchRunning
+                                ? "・待機中"
+                                : ""}
+                          </p>
+                          <p className="mt-1 text-4xl font-bold tabular-nums text-accent">
+                            {live && benchRunning
+                              ? fmtSpeed(live.rate)
+                              : last
+                                ? fmtSpeed(last.avgSpeed)
+                                : "—"}
+                          </p>
+                          <p className="mt-2 font-mono text-xs text-sub">
+                            {live && benchRunning
+                              ? `試行 ${fmtCount(live.counters)} 回 / ${live.elapsedSecs.toFixed(2)} 秒`
+                              : last
+                                ? `試行 ${fmtCount(last.counters)} 回 / ${last.elapsedSecs.toFixed(2)} 秒${last.cancelled ? "（中止）" : ""}`
+                                : "まだ計測していません"}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+
+            {benchHistory.length > 0 && (
+              <div className="rounded-2xl bg-card p-4 shadow">
+                <h2 className="mb-2 text-sm font-semibold text-sub">
+                  履歴（直近5件）
+                </h2>
+                <table className="w-full text-left font-mono text-xs">
+                  <thead>
+                    <tr className="text-sub">
+                      <th className="py-1 pr-2 font-normal">日時</th>
+                      <th className="py-1 pr-2 font-normal">GPU 方式B</th>
+                      <th className="py-1 pr-2 font-normal">GPU 方式A</th>
+                      <th className="py-1 pr-2 font-normal">CPU 方式B</th>
+                      <th className="py-1 font-normal">CPU 方式A</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {benchHistory.map((run, i) => (
+                      <tr key={i} className="border-t border-line/60">
+                        <td className="py-1 pr-2 tabular-nums">
+                          {run.at}
+                          {run.cancelled ? "（中止）" : ""}
+                        </td>
+                        {(
+                          [
+                            ["gpu", 12],
+                            ["gpu", 10],
+                            ["cpu", 12],
+                            ["cpu", 10],
+                          ] as const
+                        ).map(([e, d]) => (
+                          <td key={`${e}:${d}`} className="py-1 pr-2 tabular-nums">
+                            {fmtSpeed(
+                              run.results.find(
+                                (r) => r.engine === e && r.digits === d,
+                              )?.avgSpeed ?? 0,
+                            )}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* speed + stats */}
+            <div className="grid grid-cols-3 gap-4">
           <div className="col-span-1 rounded-2xl bg-card p-5 shadow">
             <p className="text-xs text-sub">瞬間速度（直近5秒平均）</p>
             <p className="mt-1 text-4xl font-bold tabular-nums text-accent">
@@ -661,7 +988,9 @@ export default function App() {
               <div ref={hitsEndRef} />
             </div>
           </div>
-        </div>
+            </div>
+          </>
+        )}
       </main>
     </div>
   );

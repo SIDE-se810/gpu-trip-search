@@ -23,6 +23,7 @@
 | 環境 | 方式B（SHA-1） | 方式A（DES crypt） |
 |---|---|---|
 | Radeon RX 7800 XT（OpenCL） | 約 1.99 G trips/s | 約 190 M trips/s |
+| Ryzen 7 5700X（CPU、AVX2、16スレッド） | 約 96 M trips/s | 約 38 M trips/s |
 | Core i5-4310U（CPU、AVX2） | 約 8.2 M trips/s | 約 4.6 M trips/s |
 | Cortex-A55 ×4（CPU、スカラ） | 約 3.2 M trips/s | 約 0.85 M trips/s |
 
@@ -56,6 +57,15 @@ cd app
 npm install
 npm run tauri build
 ```
+
+GUI からは GPU（OpenCL）と CPU の両エンジンで探索できる（Phase 11）。
+エンジンはセッションに記録され、再開時は記録と同じエンジンが必要
+（スレッド数は変更可）。
+
+※ リリースビルドは CPU 方式A の SIMD 経路を実効化するため
+`RUSTFLAGS="-C target-feature=+avx2"` を付けて行う。生成される
+バイナリは **AVX2 対応 CPU が必要**（フラグなしでもビルドできるが、
+その場合 CPU 方式A はスカラ経路の速度になる）。
 
 ※ アイコン画像（`app/src-tauri/icons/`）は本リポジトリに含めていない。ビルド前に任意の PNG から `cargo tauri icon` で生成すること。
 

@@ -10,18 +10,27 @@
 //!
 //! Commands:
 //! - `validate_patterns(patterns, digits)` -> per-pattern reports
-//! - `start_search(req)` / `resume_search(session_dir)` -> spawn a
-//!   worker thread; progress is pushed via `progress` events
-//!   (throttled to ~1 s), hits via `hit` events, and the end of a
-//!   run via one `finished` event.
+//! - `start_search(req)` / `resume_search(session_dir, engine,
+//!   threads)` -> spawn a worker thread; progress is pushed via
+//!   `progress` events (throttled to ~1 s), hits via `hit`
+//!   events, and the end of a run via one `finished` event.
 //! - `stop_search()` -> graceful stop (finish chunk, checkpoint).
 //! - `get_session_info(session_dir)` -> saved config + progress +
 //!   recorded hits of an existing session (resume flow).
+//! - `start_benchmark(threads)` / `stop_benchmark()` -> GPU and
+//!   CPU benchmark (Phase 9/11).
 //!
-//! Headless check: `trip-search-app --headless-oracle` runs the
+//! Phase 11: searches run on the OpenCL GPU or the native CPU
+//! engine (`trip_gpu::cpu_engine`), chosen per search in the
+//! UI; the engine is recorded in the session and enforced on
+//! resume (see `trip_gpu::session`).
+//!
+//! Headless checks: `trip-search-app --headless-oracle` runs the
 //! same job functions the commands use (no window), records the
 //! known ^SHUN hits for both schemes into fresh session dirs, and
-//! exits 0/1. Used for build verification without a desktop.
+//! exits 0/1. `--headless-cpu` does the same for the CPU engine
+//! plus resume equivalence and the engine-mismatch refusal.
+//! Used for build verification without a desktop.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -30,10 +39,31 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State};
 use trip_core::pattern::{Pattern, PatternError, SchemeKind};
+use trip_gpu::bench::{
+    cpu_bench_chunk, gpu_bench_chunk, run_benchmark, BenchResult, BENCH_CAP, BENCH_TARGET,
+};
+use trip_gpu::cpu_engine::CpuEngine;
 use trip_gpu::session::{
-    session_info, HitRecord, Progress, RunEnd, SearchConfig, Session, CHARSET_NAME,
+    cpu_default_chunk, session_info, ChunkBackend, EngineKind, HitRecord, Progress, RunEnd,
+    SearchConfig, Session, CHARSET_NAME,
 };
 use trip_gpu::Gpu;
+
+/// CPU thread count used when the UI does not specify one
+/// (Phase 11 default: 8 of 16 logical cores on the target
+/// machine — ~90% of the 16-thread scheme A rate per the
+/// Phase 10 sweep, and a conservative sustained load while
+/// ykdesk is under WHEA observation).
+const DEFAULT_CPU_THREADS: usize = 8;
+
+fn parse_engine(s: &str) -> Result<EngineKind, String> {
+    EngineKind::parse(s)
+        .ok_or_else(|| format!("エンジン指定 '{}' が不正です（gpu / cpu）", s))
+}
+
+fn clamp_threads(t: Option<usize>) -> usize {
+    t.unwrap_or(DEFAULT_CPU_THREADS).clamp(1, 64)
+}
 
 // ---------------------------------------------------------------------
 // DTOs
@@ -107,7 +137,59 @@ struct SessionInfoDto {
     elapsed_secs: f64,
     state: String,
     resumable: bool,
+    /// Engine recorded in the session (Phase 11); null for
+    /// legacy sessions written before the record existed.
+    engine: Option<String>,
+    cpu_threads: Option<usize>,
     hits: Vec<HitDto>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct BenchProgressDto {
+    /// "gpu" | "cpu"
+    engine: String,
+    /// Display label: the OpenCL device name, or the CPU
+    /// thread label.
+    label: String,
+    digits: u32,
+    counters: u64,
+    elapsed_secs: f64,
+    rate: f64,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct BenchResultDto {
+    engine: String,
+    label: String,
+    digits: u32,
+    counters: u64,
+    elapsed_secs: f64,
+    avg_speed: f64,
+    hits: u32,
+    cancelled: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct BenchFinishedDto {
+    results: Vec<BenchResultDto>,
+    cancelled: bool,
+    error: Option<String>,
+}
+
+fn bench_result_dto(engine: &str, label: &str, r: &BenchResult) -> BenchResultDto {
+    BenchResultDto {
+        engine: engine.to_string(),
+        label: label.to_string(),
+        digits: r.digits,
+        counters: r.counters,
+        elapsed_secs: r.elapsed_secs,
+        avg_speed: r.trips_per_sec(),
+        hits: r.hits,
+        cancelled: r.cancelled,
+    }
 }
 
 #[derive(Deserialize)]
@@ -118,6 +200,10 @@ struct StartRequest {
     session_dir: String,
     max_trials: Option<u64>,
     end_counter: Option<u64>,
+    /// "gpu" | "cpu" (Phase 11).
+    engine: String,
+    /// CPU worker count when engine == "cpu".
+    threads: Option<usize>,
 }
 
 fn hit_dto(h: &HitRecord) -> HitDto {
@@ -253,6 +339,8 @@ fn validate_patterns(patterns: Vec<String>, digits: u32) -> Vec<PatternReport> {
 struct EngineSlot {
     gpu: Option<Gpu>,
     stop: Option<Arc<AtomicBool>>,
+    bench_stop: Option<Arc<AtomicBool>>,
+    device_name: Option<String>,
     running: bool,
 }
 
@@ -260,7 +348,15 @@ struct AppState(Mutex<EngineSlot>);
 
 enum JobKind {
     Fresh(SearchConfig, PathBuf),
-    Resume(PathBuf),
+    /// Directory, engine to resume under, CPU threads (Cpu only).
+    Resume(PathBuf, EngineKind, Option<usize>),
+}
+
+fn kind_engine(kind: &JobKind) -> EngineKind {
+    match kind {
+        JobKind::Fresh(cfg, _) => cfg.engine,
+        JobKind::Resume(_, e, _) => *e,
+    }
 }
 
 /// Wire a session's callbacks to progress/hit sinks, converting to
@@ -291,11 +387,12 @@ fn wire_callbacks(
     }));
 }
 
-/// Run one job against `gpu` and report the outcome. All engine
-/// errors are returned as `FinishedDto` with state "error" instead
-/// of propagating, so the UI always reaches a visible end state.
+/// Run one job against `backend` (GPU or CPU engine) and report
+/// the outcome. All engine errors are returned as `FinishedDto`
+/// with state "error" instead of propagating, so the UI always
+/// reaches a visible end state.
 fn run_job(
-    gpu: &Gpu,
+    backend: &dyn ChunkBackend,
     kind: JobKind,
     stop: &AtomicBool,
     on_progress: impl FnMut(&ProgressDto) + Send + 'static,
@@ -313,15 +410,38 @@ fn run_job(
             Ok(s) => s,
             Err(e) => return fail(e),
         },
-        JobKind::Resume(dir) => match Session::resume(&dir, None, None, None, None, 0, None) {
-            Ok(s) => s,
-            Err(e) => return fail(e),
-        },
+        JobKind::Resume(dir, engine, threads) => {
+            // CPU resumes use the CPU session chunk default for
+            // the session's own scheme (the GPU default chunk
+            // would make checkpoints minutes apart at CPU
+            // speeds); GPU resumes keep the session default.
+            let chunk_size = if engine == EngineKind::Cpu {
+                session_info(&dir)
+                    .map(|i| cpu_default_chunk(i.digits))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            match Session::resume(
+                &dir,
+                None,
+                None,
+                None,
+                None,
+                chunk_size,
+                None,
+                Some(engine),
+                threads,
+            ) {
+                Ok(s) => s,
+                Err(e) => return fail(e),
+            }
+        }
     };
     session.verbose = false;
     let key_len = session_info_key_len(&session);
     wire_callbacks(&mut session, key_len, on_progress, on_hit);
-    match session.run(gpu, stop) {
+    match session.run(backend, stop) {
         Ok(end) => FinishedDto {
             state: match end {
                 RunEnd::Completed => "completed",
@@ -355,6 +475,29 @@ fn session_info_key_len(session: &Session) -> usize {
     }
 }
 
+/// Run a job on the worker thread with its progress/hit events
+/// wired to the UI, and return the final report.
+fn execute_job(
+    app: &AppHandle,
+    backend: &dyn ChunkBackend,
+    kind: JobKind,
+    stop: &AtomicBool,
+) -> FinishedDto {
+    let app_p = app.clone();
+    let app_h = app.clone();
+    run_job(
+        backend,
+        kind,
+        stop,
+        move |p| {
+            let _ = app_p.emit("progress", p.clone());
+        },
+        move |h| {
+            let _ = app_h.emit("hit", h.clone());
+        },
+    )
+}
+
 /// Spawn the worker thread for a job; emits `progress`, `hit` and
 /// finally `finished` events. Returns an error string synchronously
 /// if a job is already running.
@@ -370,6 +513,24 @@ fn spawn_job(app: AppHandle, state: &State<'_, AppState>, kind: JobKind) -> Resu
     }
     let app2 = app.clone();
     std::thread::spawn(move || {
+        let clear_slot = |app: &AppHandle| {
+            let st = app.state::<AppState>();
+            let mut slot = st.0.lock().unwrap();
+            slot.running = false;
+            slot.stop = None;
+        };
+        // CPU engine: constructed per job, no shared handle.
+        if kind_engine(&kind) == EngineKind::Cpu {
+            let threads = clamp_threads(match &kind {
+                JobKind::Fresh(cfg, _) => cfg.cpu_threads,
+                JobKind::Resume(_, _, t) => *t,
+            });
+            let cpu = CpuEngine::new(threads);
+            let finished = execute_job(&app2, &cpu, kind, &stop);
+            clear_slot(&app2);
+            let _ = app2.emit("finished", finished);
+            return;
+        }
         let gpu = {
             let st = app2.state::<AppState>();
             let mut slot = st.0.lock().unwrap();
@@ -378,7 +539,11 @@ fn spawn_job(app: AppHandle, state: &State<'_, AppState>, kind: JobKind) -> Resu
         let gpu = match gpu {
             Some(g) => Some(g),
             None => match Gpu::new() {
-                Ok((g, _name)) => Some(g),
+                Ok((g, name)) => {
+                    let st = app2.state::<AppState>();
+                    st.0.lock().unwrap().device_name = Some(name);
+                    Some(g)
+                }
                 Err(e) => {
                     let dto = FinishedDto {
                         state: "error".to_string(),
@@ -387,46 +552,188 @@ fn spawn_job(app: AppHandle, state: &State<'_, AppState>, kind: JobKind) -> Resu
                         total_hits: 0,
                         next_counter: 0,
                     };
-                    let st = app2.state::<AppState>();
-                    {
-                        let mut slot = st.0.lock().unwrap();
-                        slot.running = false;
-                        slot.stop = None;
-                    }
+                    clear_slot(&app2);
                     let _ = app2.emit("finished", dto);
                     return;
                 }
             },
         };
         let gpu = gpu.unwrap();
-        let app_p = app2.clone();
-        let app_h = app2.clone();
-        let finished = run_job(
-            &gpu,
-            kind,
-            &stop,
-            move |p| {
-                let _ = app_p.emit("progress", p.clone());
-            },
-            move |h| {
-                let _ = app_h.emit("hit", h.clone());
-            },
-        );
+        let finished = execute_job(&app2, &gpu, kind, &stop);
         {
             let st = app2.state::<AppState>();
             let mut slot = st.0.lock().unwrap();
             slot.gpu = Some(gpu);
-            slot.running = false;
-            slot.stop = None;
         }
+        clear_slot(&app2);
         let _ = app2.emit("finished", finished);
     });
     Ok(())
 }
 
+/// Spawn the benchmark worker: GPU scheme B (12桁) then A
+/// (10桁), then the same pair on the CPU engine at the
+/// selected thread count (Phase 11), ~3 s of kernel/engine
+/// time each, emitting `bench_progress` per chunk and one
+/// final `bench_finished`. Shares the single job slot with
+/// search, so the two can never run at once. The benchmark
+/// writes no session files.
+fn spawn_bench(app: AppHandle, state: &State<'_, AppState>, threads: usize) -> Result<(), String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = state.0.lock().unwrap();
+        if slot.running {
+            return Err("すでに検索またはベンチマークが実行中です".to_string());
+        }
+        slot.running = true;
+        slot.bench_stop = Some(stop.clone());
+    }
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        let finish = |app: &AppHandle, dto: BenchFinishedDto| {
+            let _ = app.emit("bench_finished", dto);
+        };
+        let clear_slot = |app: &AppHandle| {
+            let st = app.state::<AppState>();
+            let mut slot = st.0.lock().unwrap();
+            slot.running = false;
+            slot.bench_stop = None;
+        };
+        let (gpu, device) = {
+            let st = app2.state::<AppState>();
+            let mut slot = st.0.lock().unwrap();
+            match slot.gpu.take() {
+                Some(g) => (Some(g), slot.device_name.clone().unwrap_or_default()),
+                None => (None, String::new()),
+            }
+        };
+        let (gpu, device) = match gpu {
+            Some(g) => (g, device),
+            None => match Gpu::new() {
+                Ok((g, name)) => {
+                    let st = app2.state::<AppState>();
+                    st.0.lock().unwrap().device_name = Some(name.clone());
+                    (g, name)
+                }
+                Err(e) => {
+                    clear_slot(&app2);
+                    finish(
+                        &app2,
+                        BenchFinishedDto {
+                            results: Vec::new(),
+                            cancelled: false,
+                            error: Some(format!(
+                                "GPU (OpenCL) の初期化に失敗しました: {}",
+                                e
+                            )),
+                        },
+                    );
+                    return;
+                }
+            },
+        };
+        let cpu = CpuEngine::new(threads);
+        let cpu_label = format!("CPU（{}スレッド）", threads);
+        // (engine, label, backend, chunk) in measurement order:
+        // GPU B, GPU A, CPU B, CPU A.
+        let plan: [(&str, &str, &dyn ChunkBackend, usize); 4] = [
+            ("gpu", device.as_str(), &gpu, gpu_bench_chunk(12)),
+            ("gpu", device.as_str(), &gpu, gpu_bench_chunk(10)),
+            ("cpu", cpu_label.as_str(), &cpu, cpu_bench_chunk(12)),
+            ("cpu", cpu_label.as_str(), &cpu, cpu_bench_chunk(10)),
+        ];
+        let digits_plan = [12u32, 10, 12, 10];
+        let mut results: Vec<BenchResultDto> = Vec::new();
+        let mut cancelled = false;
+        let mut error: Option<String> = None;
+        for (i, (engine, label, backend, chunk)) in plan.into_iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let digits = digits_plan[i];
+            let app_p = app2.clone();
+            let eng = engine.to_string();
+            let lab = label.to_string();
+            let r = run_benchmark(
+                backend,
+                digits,
+                chunk,
+                BENCH_TARGET,
+                BENCH_CAP,
+                &stop,
+                move |p| {
+                    let _ = app_p.emit(
+                        "bench_progress",
+                        BenchProgressDto {
+                            engine: eng.clone(),
+                            label: lab.clone(),
+                            digits: p.digits,
+                            counters: p.counters,
+                            elapsed_secs: p.elapsed_secs,
+                            rate: p.rate,
+                        },
+                    );
+                },
+            );
+            match r {
+                Ok(res) => {
+                    if res.cancelled {
+                        cancelled = true;
+                    }
+                    results.push(bench_result_dto(engine, label, &res));
+                    if cancelled {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    error = Some(format!("ベンチマークに失敗しました: {}", e));
+                    break;
+                }
+            }
+        }
+        {
+            let st = app2.state::<AppState>();
+            let mut slot = st.0.lock().unwrap();
+            slot.gpu = Some(gpu);
+        }
+        clear_slot(&app2);
+        finish(
+            &app2,
+            BenchFinishedDto {
+                results,
+                cancelled,
+                error,
+            },
+        );
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn start_benchmark(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    threads: Option<usize>,
+) -> Result<(), String> {
+    spawn_bench(app, &state, clamp_threads(threads))
+}
+
+#[tauri::command]
+fn stop_benchmark(state: State<'_, AppState>) -> bool {
+    let slot = state.0.lock().unwrap();
+    if let Some(stop) = &slot.bench_stop {
+        stop.store(true, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
 #[tauri::command]
 fn start_search(app: AppHandle, state: State<'_, AppState>, req: StartRequest) -> Result<(), String> {
     scheme_of(req.digits)?;
+    let engine = parse_engine(&req.engine)?;
     if req.patterns.is_empty() {
         return Err("パターンを1件以上入力してください".to_string());
     }
@@ -439,6 +746,7 @@ fn start_search(app: AppHandle, state: State<'_, AppState>, req: StartRequest) -
         (None, Some(m)) => m, // start is always 0 for a fresh GUI search
         (None, None) => u64::MAX,
     };
+    let threads = clamp_threads(req.threads);
     let cfg = SearchConfig {
         digits: req.digits,
         patterns: req.patterns,
@@ -446,18 +754,52 @@ fn start_search(app: AppHandle, state: State<'_, AppState>, req: StartRequest) -
         key_len,
         start: 0,
         end,
-        chunk_size: 0,
+        chunk_size: if engine == EngineKind::Cpu {
+            cpu_default_chunk(req.digits)
+        } else {
+            0
+        },
         stop_after_chunks: None,
+        engine,
+        cpu_threads: if engine == EngineKind::Cpu {
+            Some(threads)
+        } else {
+            None
+        },
     };
     spawn_job(app, &state, JobKind::Fresh(cfg, PathBuf::from(req.session_dir)))
 }
 
 #[tauri::command]
-fn resume_search(app: AppHandle, state: State<'_, AppState>, session_dir: String) -> Result<(), String> {
+fn resume_search(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_dir: String,
+    engine: String,
+    threads: Option<usize>,
+) -> Result<(), String> {
+    let engine = parse_engine(&engine)?;
     // Fail fast (and inline in the UI) on a bad session directory or
     // a config problem the engine's resume validation would reject.
-    session_info(Path::new(&session_dir)).map_err(|e| e.to_string())?;
-    spawn_job(app, &state, JobKind::Resume(PathBuf::from(session_dir)))
+    let info = session_info(Path::new(&session_dir)).map_err(|e| e.to_string())?;
+    if let Some(rec) = &info.engine {
+        if rec != engine.as_str() {
+            return Err(format!(
+                "このセッションは {} エンジンで作成されています。検索エンジンを {} に切り替えてから再開してください",
+                rec.to_uppercase(),
+                rec.to_uppercase()
+            ));
+        }
+    }
+    spawn_job(
+        app,
+        &state,
+        JobKind::Resume(
+            PathBuf::from(session_dir),
+            engine,
+            Some(clamp_threads(threads)),
+        ),
+    )
 }
 
 #[tauri::command]
@@ -496,6 +838,8 @@ fn get_session_info(session_dir: String) -> Result<SessionInfoDto, String> {
         elapsed_secs: info.elapsed_secs,
         state: info.state,
         resumable: info.resumable,
+        engine: info.engine,
+        cpu_threads: info.cpu_threads,
         hits,
     })
 }
@@ -530,6 +874,8 @@ fn headless_oracle() -> i32 {
             end,
             chunk_size: 0,
             stop_after_chunks: None,
+            engine: EngineKind::Gpu,
+            cpu_threads: None,
         };
         let stop = AtomicBool::new(false);
         let seen: Arc<Mutex<Vec<HitDto>>> = Arc::new(Mutex::new(Vec::new()));
@@ -590,6 +936,351 @@ fn headless_oracle() -> i32 {
     0
 }
 
+/// Headless benchmark check: runs the same library benchmark
+/// the GUI's benchmark mode uses and prints one line per scheme.
+/// Exits 1 if either scheme errors or reports hits (the bench
+/// pattern must stay hit-free, or the timing is suspect).
+fn headless_bench() -> i32 {
+    let (gpu, name) = match Gpu::new() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("HEADLESS_FAIL gpu init: {}", e);
+            return 1;
+        }
+    };
+    println!("HEADLESS_DEVICE {}", name);
+    let stop = AtomicBool::new(false);
+    for digits in [12u32, 10] {
+        match run_benchmark(
+            &gpu,
+            digits,
+            gpu_bench_chunk(digits),
+            BENCH_TARGET,
+            BENCH_CAP,
+            &stop,
+            |p| {
+                println!(
+                    "HEADLESS_BENCH_PROGRESS digits={} counters={} rate={:.1}",
+                    p.digits,
+                    p.counters,
+                    p.rate / 1e6
+                );
+            },
+        ) {
+            Ok(r) => {
+                println!(
+                    "HEADLESS_BENCH digits={} counters={} secs={:.3} mtrips={:.1} hits={} cancelled={}",
+                    r.digits,
+                    r.counters,
+                    r.elapsed_secs,
+                    r.trips_per_sec() / 1e6,
+                    r.hits,
+                    r.cancelled
+                );
+                if r.hits != 0 || r.cancelled {
+                    eprintln!(
+                        "HEADLESS_FAIL digits={} hits={} cancelled={}",
+                        r.digits, r.hits, r.cancelled
+                    );
+                    return 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("HEADLESS_FAIL digits={} bench: {}", digits, e);
+                return 1;
+            }
+        }
+    }
+    // CPU section (Phase 11): same loop, CPU engine at the GUI
+    // default thread count, CPU-sized chunks.
+    let cpu = CpuEngine::new(DEFAULT_CPU_THREADS);
+    for digits in [12u32, 10] {
+        match run_benchmark(
+            &cpu,
+            digits,
+            cpu_bench_chunk(digits),
+            BENCH_TARGET,
+            BENCH_CAP,
+            &stop,
+            |_| {},
+        ) {
+            Ok(r) => {
+                println!(
+                    "HEADLESS_BENCH_CPU digits={} counters={} secs={:.3} mtrips={:.1} hits={} cancelled={}",
+                    r.digits,
+                    r.counters,
+                    r.elapsed_secs,
+                    r.trips_per_sec() / 1e6,
+                    r.hits,
+                    r.cancelled
+                );
+                if r.hits != 0 || r.cancelled {
+                    eprintln!(
+                        "HEADLESS_FAIL cpu digits={} hits={} cancelled={}",
+                        r.digits, r.hits, r.cancelled
+                    );
+                    return 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("HEADLESS_FAIL cpu digits={} bench: {}", digits, e);
+                return 1;
+            }
+        }
+    }
+    println!("HEADLESS_BENCH_ALL_OK");
+    0
+}
+
+/// Sorted (counter, key, trip, pattern) tuples of a session's
+/// recorded hits, for equivalence comparison.
+fn hit_tuples(dir: &Path, key_len: usize) -> Vec<(u64, String, String, String)> {
+    let mut v: Vec<(u64, String, String, String)> = trip_gpu::session::read_hits(dir, key_len)
+        .unwrap_or_default()
+        .iter()
+        .map(|h| (h.counter, h.key.clone(), h.trip.clone(), h.pattern.clone()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// Headless CPU check (Phase 11, no window): proves the CPU
+/// engine through the app's own code paths —
+/// 1. both ^SHUN oracles via `run_job` (the Tauri command path)
+///    with a CPU `SearchConfig`;
+/// 2. interrupted + resumed CPU sessions reproduce the CLI's
+///    resume-equivalence hit sets (A ^SHU 2M = 9, B ^SHU 20M =
+///    83), via the same Session API the commands drive;
+/// 3. resuming a CPU session under the GPU engine is refused
+///    with the engine-mismatch error.
+fn headless_cpu() -> i32 {
+    let threads = DEFAULT_CPU_THREADS;
+    let cpu = CpuEngine::new(threads);
+    println!("HEADLESS_CPU threads={}", threads);
+
+    // --- 1. Oracles through run_job ---
+    let cases: [(u32, u64, &str, &str, u64); 2] = [
+        (12, 30_000_000, "00000001zNaM", "SHUNbIPDjvYW", 29_405_010),
+        (10, 8_000_000, "0000U4Ot", "SHUNTRrymI", 7_166_759),
+    ];
+    for (digits, end, want_key, want_trip, want_counter) in cases {
+        let dir = std::env::temp_dir().join(format!("trip-gui-cpu-oracle-{}", digits));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = SearchConfig {
+            digits,
+            patterns: vec!["^SHUN".to_string()],
+            charset_name: CHARSET_NAME.to_string(),
+            key_len: if digits == 10 { 8 } else { 12 },
+            start: 0,
+            end,
+            chunk_size: cpu_default_chunk(digits),
+            stop_after_chunks: None,
+            engine: EngineKind::Cpu,
+            cpu_threads: Some(threads),
+        };
+        let stop = AtomicBool::new(false);
+        let seen: Arc<Mutex<Vec<HitDto>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let finished = run_job(
+            &cpu,
+            JobKind::Fresh(cfg, dir.clone()),
+            &stop,
+            move |p| {
+                println!(
+                    "HEADLESS_CPU_PROGRESS digits={} next={} trials={} hits={} avg={:.0}",
+                    digits, p.next_counter, p.total_trials, p.total_hits, p.avg_speed
+                );
+            },
+            move |h| {
+                println!(
+                    "HEADLESS_CPU_HIT counter={} key=#{} trip={}",
+                    h.counter, h.key, h.trip
+                );
+                seen2.lock().unwrap().push(h.clone());
+            },
+        );
+        if finished.state != "completed" {
+            eprintln!(
+                "HEADLESS_FAIL cpu digits={} finished={} error={:?}",
+                digits, finished.state, finished.error
+            );
+            return 1;
+        }
+        let hits = seen.lock().unwrap();
+        let found = hits
+            .iter()
+            .any(|h| h.counter == want_counter && h.key == want_key && h.trip == want_trip);
+        if !found {
+            eprintln!(
+                "HEADLESS_FAIL cpu digits={} oracle hit counter={} not in {:?}",
+                digits, want_counter, *hits
+            );
+            return 1;
+        }
+        let info = match session_info(&dir) {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("HEADLESS_FAIL cpu digits={} session_info: {}", digits, e);
+                return 1;
+            }
+        };
+        if info.engine.as_deref() != Some("cpu") {
+            eprintln!(
+                "HEADLESS_FAIL cpu digits={} session engine record is {:?}, expected cpu",
+                digits, info.engine
+            );
+            return 1;
+        }
+        println!(
+            "HEADLESS_CPU_ORACLE_OK digits={} counter={} key=#{} trip=◆{} trials={}",
+            digits, want_counter, want_key, want_trip, finished.total_trials
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 2+3. Resume equivalence + engine mismatch ---
+    // (digits, range end, chunk, stop-after-chunks, expected hits)
+    let eq_cases: [(u32, u64, u64, u64, usize); 2] = [
+        (10, 2_000_000, 262_144, 3, 9),
+        (12, 20_000_000, 1_048_576, 5, 83),
+    ];
+    for (digits, end, chunk, stop_after, want_hits) in eq_cases {
+        let key_len = if digits == 10 { 8 } else { 12 };
+        let mk_cfg = |stop_after_chunks: Option<u64>| SearchConfig {
+            digits,
+            patterns: vec!["^SHU".to_string()],
+            charset_name: CHARSET_NAME.to_string(),
+            key_len,
+            start: 0,
+            end,
+            chunk_size: chunk,
+            stop_after_chunks,
+            engine: EngineKind::Cpu,
+            cpu_threads: Some(threads),
+        };
+        let stop = AtomicBool::new(false);
+        // Uninterrupted run.
+        let dfull = std::env::temp_dir().join(format!("trip-gui-cpu-eq-full-{}", digits));
+        let _ = std::fs::remove_dir_all(&dfull);
+        let mut s = match Session::create(&dfull, &mk_cfg(None)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("HEADLESS_FAIL cpu eq digits={} create: {}", digits, e);
+                return 1;
+            }
+        };
+        s.verbose = false;
+        match s.run(&cpu, &stop) {
+            Ok(RunEnd::Completed) => {}
+            other => {
+                eprintln!("HEADLESS_FAIL cpu eq digits={} full run: {:?}", digits, other);
+                return 1;
+            }
+        }
+        let full_hits = hit_tuples(&dfull, key_len);
+        // Interrupted run.
+        let dsplit = std::env::temp_dir().join(format!("trip-gui-cpu-eq-split-{}", digits));
+        let _ = std::fs::remove_dir_all(&dsplit);
+        let mut s = match Session::create(&dsplit, &mk_cfg(Some(stop_after))) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("HEADLESS_FAIL cpu eq digits={} create split: {}", digits, e);
+                return 1;
+            }
+        };
+        s.verbose = false;
+        match s.run(&cpu, &stop) {
+            Ok(RunEnd::Interrupted) => {}
+            other => {
+                eprintln!(
+                    "HEADLESS_FAIL cpu eq digits={} split run: {:?}",
+                    digits, other
+                );
+                return 1;
+            }
+        }
+        // Engine mismatch: resuming this CPU session as GPU must
+        // be refused with the engine error.
+        match Session::resume(
+            &dsplit,
+            None,
+            None,
+            None,
+            None,
+            chunk,
+            None,
+            Some(EngineKind::Gpu),
+            None,
+        ) {
+            Ok(_) => {
+                eprintln!(
+                    "HEADLESS_FAIL cpu eq digits={} engine mismatch was NOT refused",
+                    digits
+                );
+                return 1;
+            }
+            Err(e) => {
+                if !e.to_string().contains("engine") {
+                    eprintln!(
+                        "HEADLESS_FAIL cpu eq digits={} unexpected mismatch error: {}",
+                        digits, e
+                    );
+                    return 1;
+                }
+                println!("HEADLESS_CPU_ENGINE_MISMATCH_OK digits={} ({})", digits, e);
+            }
+        }
+        // Resume under CPU and finish.
+        let mut s2 = match Session::resume(
+            &dsplit,
+            None,
+            None,
+            None,
+            None,
+            chunk,
+            None,
+            Some(EngineKind::Cpu),
+            Some(threads),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("HEADLESS_FAIL cpu eq digits={} resume: {}", digits, e);
+                return 1;
+            }
+        };
+        s2.verbose = false;
+        match s2.run(&cpu, &stop) {
+            Ok(RunEnd::Completed) => {}
+            other => {
+                eprintln!(
+                    "HEADLESS_FAIL cpu eq digits={} resumed run: {:?}",
+                    digits, other
+                );
+                return 1;
+            }
+        }
+        let split_hits = hit_tuples(&dsplit, key_len);
+        if split_hits != full_hits || full_hits.len() != want_hits {
+            eprintln!(
+                "HEADLESS_FAIL cpu eq digits={} full={} split={} want={}",
+                digits,
+                full_hits.len(),
+                split_hits.len(),
+                want_hits
+            );
+            return 1;
+        }
+        println!(
+            "HEADLESS_CPU_RESUME_OK digits={} hits={} (full == interrupted+resumed)",
+            digits, full_hits.len()
+        );
+        let _ = std::fs::remove_dir_all(&dfull);
+        let _ = std::fs::remove_dir_all(&dsplit);
+    }
+    println!("HEADLESS_CPU_ALL_OK");
+    0
+}
+
 // ---------------------------------------------------------------------
 
 fn main() {
@@ -597,11 +1288,19 @@ fn main() {
     if args.len() >= 2 && args[1] == "--headless-oracle" {
         std::process::exit(headless_oracle());
     }
+    if args.len() >= 2 && args[1] == "--headless-bench" {
+        std::process::exit(headless_bench());
+    }
+    if args.len() >= 2 && args[1] == "--headless-cpu" {
+        std::process::exit(headless_cpu());
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState(Mutex::new(EngineSlot {
             gpu: None,
             stop: None,
+            bench_stop: None,
+            device_name: None,
             running: false,
         })))
         .invoke_handler(tauri::generate_handler![
@@ -609,7 +1308,9 @@ fn main() {
             start_search,
             resume_search,
             stop_search,
-            get_session_info
+            get_session_info,
+            start_benchmark,
+            stop_benchmark
         ])
         .run(tauri::generate_context!())
         .expect("error while running the trip search app");
