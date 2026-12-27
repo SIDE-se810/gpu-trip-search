@@ -164,6 +164,12 @@ function fmtDuration(secs: number | null): string {
   return `${r}秒`;
 }
 
+// Phase 19 (F1): only the latest this-many hits are rendered as
+// DOM rows. Rendering thousands of rows (e.g. a loaded session
+// with 1,265 hits) made every keystroke re-render the whole
+// table. The full list always remains in hits.txt / hits.csv.
+const HIT_RENDER_CAP = 200;
+
 const BOARDS = [
   { name: "5ch", enabled: true },
   { name: "ふたば", enabled: false },
@@ -179,7 +185,7 @@ export default function App() {
   const [spaceInfo, setSpaceInfo] = useState<SpaceInfo | null>(null);
   const [engine, setEngine] = useState<"gpu" | "cpu">("gpu");
   const [threads, setThreads] = useState(8);
-  const [rows, setRows] = useState<string[]>(["^SHUN"]);
+  const [rows, setRows] = useState<string[]>(["^TRIP"]);
   const [reports, setReports] = useState<Map<number, PatternReport>>(new Map());
   const [sessionDir, setSessionDir] = useState("");
   const [maxTrials, setMaxTrials] = useState("");
@@ -191,7 +197,18 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [info, setInfo] = useState<SessionInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
-  const hitsEndRef = useRef<HTMLDivElement | null>(null);
+  // Phase 19 (F1): hit events are buffered and flushed into React
+  // state ~4x/s. A fast search can produce dozens of hits per
+  // second; one setState (and full list re-render) per hit froze
+  // the UI. The buffer is display-only — every hit is always
+  // recorded in the session's hits.csv / hits.txt by the backend.
+  const hitBufferRef = useRef<Hit[]>([]);
+  const flushHits = useCallback(() => {
+    if (hitBufferRef.current.length === 0) return;
+    const batch = hitBufferRef.current;
+    hitBufferRef.current = [];
+    setHits((prev) => [...prev, ...batch]);
+  }, []);
 
   // ---- benchmark mode ----
   const [mode, setMode] = useState<"search" | "bench">("search");
@@ -259,9 +276,9 @@ export default function App() {
         await listen<Progress>("progress", (e) => setProgress(e.payload)),
       );
       unlistens.push(
-        await listen<Hit>("hit", (e) =>
-          setHits((prev) => [...prev, e.payload]),
-        ),
+        await listen<Hit>("hit", (e) => {
+          hitBufferRef.current.push(e.payload);
+        }),
       );
       unlistens.push(
         await listen<BenchProgress>("bench_progress", (e) => {
@@ -295,6 +312,7 @@ export default function App() {
       unlistens.push(
         await listen<Finished>("finished", (e) => {
           const f = e.payload;
+          flushHits();
           setRunning(false);
           setStopping(false);
           if (f.state === "completed") {
@@ -315,9 +333,13 @@ export default function App() {
     };
   }, []);
 
+  // Phase 19 (F1): flush buffered hits ~4x/s. (The old per-hit
+  // scrollIntoView effect was removed: it forced a layout pass on
+  // every hit and was a major contributor to the freeze.)
   useEffect(() => {
-    hitsEndRef.current?.scrollIntoView({ block: "nearest" });
-  }, [hits]);
+    const t = setInterval(flushHits, 250);
+    return () => clearInterval(t);
+  }, [flushHits]);
 
   // ---- actions ----
   const pickDir = useCallback(async () => {
@@ -332,6 +354,7 @@ export default function App() {
   const start = useCallback(async () => {
     setErrorMsg(null);
     setInfoError(null);
+    hitBufferRef.current = [];
     setHits([]);
     setProgress(null);
     const mt = maxTrials.trim() === "" ? null : Number(maxTrials.trim());
@@ -451,11 +474,21 @@ export default function App() {
 
   const canStart =
     !running && !benchRunning && allValidated && !hasError && sessionDir.trim() !== "";
+  // Phase 19 (F3): resume always uses the session's own recorded
+  // patterns — the backend ignores the pattern rows in the UI.
+  // If the rows differ from the loaded session's patterns, the
+  // old behaviour silently resumed the session's (old) pattern;
+  // now 再開 is disabled and the mismatch is spelled out instead.
+  const patternsMatchSession =
+    info != null &&
+    activePatterns.length === info.patterns.length &&
+    activePatterns.every((p, i) => p === info.patterns[i]);
   const canResume =
     !running &&
     info?.resumable === true &&
     sessionDir.trim() !== "" &&
-    (info?.engine == null || info.engine === engine);
+    (info?.engine == null || info.engine === engine) &&
+    patternsMatchSession;
 
   return (
     <div className="flex h-full">
@@ -724,6 +757,14 @@ export default function App() {
               再開
             </button>
           </div>
+          {info && info.resumable && !patternsMatchSession && (
+            <p className="mt-2 text-xs text-warn">
+              セッションのパターン（{info.patterns.join(" / ")}
+              ）と現在の入力が異なるため再開できません。再開はセッションのパターン{" "}
+              {info.patterns.join(" / ")}
+              で行われます。パターンを変更する場合は新しいフォルダで開始してください。
+            </p>
+          )}
           {infoError && (
             <p className="mt-2 text-xs text-danger">{infoError}</p>
           )}
@@ -1050,7 +1091,7 @@ export default function App() {
                           const text = e.clipboardData.getData("text");
                           if (pasteRows(i, text)) e.preventDefault();
                         }}
-                        placeholder="^SHUN"
+                        placeholder="例: ^ABC / ABC$ / [Aa]BC"
                         spellCheck={false}
                         className={`min-w-0 flex-1 rounded-lg border bg-card px-2 py-1.5 font-mono text-sm text-main outline-none ${
                           rep && !rep.ok ? "border-danger" : "border-line focus:border-accent"
@@ -1095,6 +1136,13 @@ export default function App() {
             <h2 className="mb-2 text-sm font-semibold text-sub">
               ヒット一覧（{hits.length}件・記録順）
             </h2>
+            {hits.length > HIT_RENDER_CAP && (
+              <p className="mb-2 text-xs text-sub">
+                表示は最新{HIT_RENDER_CAP}件のみです。全{hits.length}
+                件はセッションフォルダの hits.txt / hits.csv
+                に記録されています。
+              </p>
+            )}
             <div className="min-h-0 flex-1 overflow-y-auto pr-1">
               {hits.length === 0 ? (
                 <p className="text-sm text-sub">まだヒットはありません。</p>
@@ -1109,7 +1157,7 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {hits.map((h, i) => (
+                    {hits.slice(-HIT_RENDER_CAP).map((h, i) => (
                       <tr key={i} className="border-t border-line/60">
                         <td className="py-1 pr-2">#{h.key}</td>
                         <td className="py-1 pr-2 text-accent">◆{h.trip}</td>
@@ -1120,7 +1168,6 @@ export default function App() {
                   </tbody>
                 </table>
               )}
-              <div ref={hitsEndRef} />
             </div>
           </div>
             </div>

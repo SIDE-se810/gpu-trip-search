@@ -315,8 +315,12 @@ fn localise_warning(w: &str) -> String {
     }
 }
 
+// Phase 19 (F2): commands that validate, read session files or
+// set up a job are `async` so Tauri runs them off the UI/main
+// thread; the blocking file I/O in get_session_info /
+// resume_search runs inside spawn_blocking.
 #[tauri::command]
-fn validate_patterns(patterns: Vec<String>, digits: u32) -> Vec<PatternReport> {
+async fn validate_patterns(patterns: Vec<String>, digits: u32) -> Vec<PatternReport> {
     let scheme = match scheme_of(digits) {
         Ok(s) => s,
         Err(msg) => {
@@ -758,7 +762,11 @@ fn stop_benchmark(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-fn start_search(app: AppHandle, state: State<'_, AppState>, req: StartRequest) -> Result<(), String> {
+async fn start_search(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: StartRequest,
+) -> Result<(), String> {
     scheme_of(req.digits)?;
     let engine = parse_engine(&req.engine)?;
     if req.patterns.is_empty() {
@@ -804,7 +812,7 @@ fn start_search(app: AppHandle, state: State<'_, AppState>, req: StartRequest) -
 }
 
 #[tauri::command]
-fn resume_search(
+async fn resume_search(
     app: AppHandle,
     state: State<'_, AppState>,
     session_dir: String,
@@ -814,7 +822,18 @@ fn resume_search(
     let engine = parse_engine(&engine)?;
     // Fail fast (and inline in the UI) on a bad session directory or
     // a config problem the engine's resume validation would reject.
-    let info = session_info(Path::new(&session_dir)).map_err(|e| e.to_string())?;
+    // The probe reads session files (blocking I/O), so it runs on
+    // the blocking pool (Phase 19, F2).
+    let probe_dir = PathBuf::from(&session_dir);
+    // The error is mapped to String inside the closure:
+    // session_info's Box<dyn Error> is not Send, so it cannot
+    // cross the spawn_blocking boundary as-is.
+    let info = tauri::async_runtime::spawn_blocking(move || {
+        session_info(&probe_dir).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
     if let Some(rec) = &info.engine {
         if rec != engine.as_str() {
             return Err(format!(
@@ -847,8 +866,17 @@ fn stop_search(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-fn get_session_info(session_dir: String) -> Result<SessionInfoDto, String> {
-    let dir = Path::new(&session_dir);
+async fn get_session_info(session_dir: String) -> Result<SessionInfoDto, String> {
+    // Reading status.txt / hits.csv is blocking file I/O (and the
+    // folder may live in a sync tree); keep it off the UI thread
+    // and off the async runtime's worker threads (Phase 19, F2).
+    tauri::async_runtime::spawn_blocking(move || session_info_dto(&session_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn session_info_dto(session_dir: &str) -> Result<SessionInfoDto, String> {
+    let dir = Path::new(session_dir);
     let info = session_info(dir).map_err(|e| e.to_string())?;
     let space = KeySpace::from_config(&info.charset, info.digits, info.key_length)
         .ok_or_else(|| format!("文字種 '{}' のキー空間を構築できません", info.charset))?;
@@ -884,7 +912,7 @@ fn get_session_info(session_dir: String) -> Result<SessionInfoDto, String> {
 /// the UI shows the fixed byte length, the character range, the
 /// shape count and the total space in SJIS mode.
 #[tauri::command]
-fn get_space_info(charset: String, digits: u32) -> Result<SpaceInfoDto, String> {
+async fn get_space_info(charset: String, digits: u32) -> Result<SpaceInfoDto, String> {
     let key_len = if digits == 10 { 8 } else { 12 };
     let space = KeySpace::from_config(&charset, digits, key_len)
         .ok_or_else(|| format!("文字種 '{}' は未対応です", charset))?;
