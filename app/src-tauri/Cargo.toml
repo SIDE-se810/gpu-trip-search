@@ -1,6 +1,6 @@
 [package]
 name = "trip-search-app"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Tauri 2 GUI for the GPU trip search tool (Phase 4b)"
 license = "GPL-3.0-or-later"

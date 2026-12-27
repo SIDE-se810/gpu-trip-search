@@ -170,6 +170,14 @@ function fmtDuration(secs: number | null): string {
 // table. The full list always remains in hits.txt / hits.csv.
 const HIT_RENDER_CAP = 200;
 
+/// Local-time stamp for an archive folder name:
+/// `YYYYMMDD-HHMMSS` (Phase 20). The backend validates the
+/// charset and appends `-2`, `-3`, … on collisions.
+function localStamp(d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
 const BOARDS = [
   { name: "5ch", enabled: true },
   { name: "ふたば", enabled: false },
@@ -197,6 +205,17 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [info, setInfo] = useState<SessionInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
+  // Phase 20: when 開始 targets a folder that already holds a
+  // session, the backend reports SESSION_EXISTS and the user
+  // chooses in a dialog: archive the old session into
+  // _archive/<timestamp>/ and start fresh in the same folder,
+  // resume the old session (offered when the current settings
+  // are identical to it), or cancel. Nothing is ever deleted.
+  const [archivePrompt, setArchivePrompt] = useState<{
+    info: SessionInfo | null;
+    sameIdentity: boolean;
+  } | null>(null);
+  const [archiving, setArchiving] = useState(false);
   // Phase 19 (F1): hit events are buffered and flushed into React
   // state ~4x/s. A fast search can produce dozens of hits per
   // second; one setState (and full list re-render) per hit froze
@@ -374,8 +393,32 @@ export default function App() {
       setRunning(true);
       setStatus("running");
     } catch (e) {
+      const msg = String(e);
+      if (msg.startsWith("SESSION_EXISTS")) {
+        // Phase 20: the folder already holds a session. Load
+        // its info for the choice dialog (and the sidebar, so
+        // キャンセル後にそのまま「再開」へ進める) and let the
+        // user decide: archive + restart, resume, or cancel.
+        let loaded: SessionInfo | null = null;
+        try {
+          loaded = await invoke<SessionInfo>("get_session_info", {
+            sessionDir,
+          });
+          setInfo(loaded);
+        } catch {
+          loaded = null;
+        }
+        const sameIdentity =
+          loaded != null &&
+          loaded.digits === digits &&
+          loaded.charset === charset &&
+          loaded.patterns.length === activePatterns.length &&
+          loaded.patterns.every((p, i) => p === activePatterns[i]);
+        setArchivePrompt({ info: loaded, sameIdentity });
+        return;
+      }
       setStatus("error");
-      setErrorMsg(String(e));
+      setErrorMsg(msg);
     }
   }, [digits, activePatterns, sessionDir, maxTrials, engine, threads, charset]);
 
@@ -433,6 +476,35 @@ export default function App() {
       setErrorMsg(String(e));
     }
   }, [sessionDir, engine, threads]);
+
+  // Phase 20: archive the folder's existing session into
+  // _archive/<local timestamp>/, then retry the start in the
+  // same (now empty) folder.
+  const confirmArchive = useCallback(async () => {
+    setArchiving(true);
+    try {
+      await invoke<string>("archive_session", {
+        sessionDir,
+        stamp: localStamp(),
+      });
+      setArchivePrompt(null);
+      setInfo(null);
+      await start();
+    } catch (e) {
+      setArchivePrompt(null);
+      setStatus("error");
+      setErrorMsg(String(e));
+    } finally {
+      setArchiving(false);
+    }
+  }, [sessionDir, start]);
+
+  // Phase 20: the dialog's 「このまま再開」 — close the dialog
+  // and resume the existing session as-is.
+  const resumeFromPrompt = useCallback(async () => {
+    setArchivePrompt(null);
+    await resume();
+  }, [resume]);
 
   // ---- pattern row editing ----
   const setRow = (i: number, v: string) =>
@@ -860,6 +932,105 @@ export default function App() {
         {errorMsg && (
           <div className="rounded-2xl border border-danger/50 bg-danger/10 px-4 py-3 text-sm text-danger">
             {errorMsg}
+          </div>
+        )}
+
+        {/* Phase 20: the folder already holds a session — offer
+            to archive it into _archive/ and start fresh, instead
+            of failing with the raw engine error. */}
+        {archivePrompt && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+            <div className="w-full max-w-md rounded-2xl bg-card p-5 shadow">
+              <h2 className="text-sm font-semibold">
+                このフォルダには既存のセッションがあります
+              </h2>
+              {archivePrompt.info ? (
+                <dl className="mt-3 space-y-1 text-sm">
+                  <div className="flex justify-between">
+                    <dt className="text-sub">保存済み設定</dt>
+                    <dd>
+                      {archivePrompt.info.digits}桁 / {archivePrompt.info.scheme}方式
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-sub">文字種</dt>
+                    <dd>
+                      {archivePrompt.info.charset === "sjis"
+                        ? "SJIS 全文"
+                        : archivePrompt.info.charset === "symbols"
+                          ? "英数字＋記号 93文字"
+                          : "英数字 62文字"}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-sub">パターン</dt>
+                    <dd className="font-mono">
+                      {archivePrompt.info.patterns.join(" ")}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-sub">累計試行</dt>
+                    <dd className="font-mono">
+                      {fmtCount(archivePrompt.info.totalTrials)}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-sub">ヒット</dt>
+                    <dd className="font-mono">
+                      {fmtCount(archivePrompt.info.totalHits)}件
+                    </dd>
+                  </div>
+                </dl>
+              ) : (
+                <p className="mt-2 text-sm leading-relaxed text-sub">
+                  セッション情報を読み込めませんでした。
+                </p>
+              )}
+              {archivePrompt.sameIdentity ? (
+                <p className="mt-3 text-sm leading-relaxed">
+                  現在の設定（桁数・文字種・パターン）はこのセッションと
+                  同じです。続きを検索する場合は「このまま再開」が自然です。
+                  最初から検索し直す場合は、旧セッションを退避してから
+                  開始できます。
+                </p>
+              ) : (
+                <p className="mt-3 text-sm leading-relaxed">
+                  旧セッションをフォルダ内の{" "}
+                  <span className="font-mono">_archive</span>{" "}
+                  へ退避すると、同じフォルダで新しい探索を開始できます。
+                  退避したセッションは削除されず、退避先のフォルダを
+                  指定すれば後から読み込み・再開できます。
+                </p>
+              )}
+              <div className="mt-4 flex flex-col gap-2">
+                <button
+                  onClick={confirmArchive}
+                  disabled={archiving}
+                  className="rounded-xl bg-accent px-3 py-2 text-sm font-bold text-[#06222b] transition disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {archiving ? "退避中…" : "旧セッションを退避して新規開始"}
+                </button>
+                {archivePrompt.sameIdentity &&
+                  archivePrompt.info?.resumable &&
+                  (archivePrompt.info.engine == null ||
+                    archivePrompt.info.engine === engine) && (
+                    <button
+                      onClick={resumeFromPrompt}
+                      disabled={archiving}
+                      className="rounded-xl bg-card2 px-3 py-2 text-sm font-semibold hover:bg-line/40 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      このまま再開
+                    </button>
+                  )}
+                <button
+                  onClick={() => setArchivePrompt(null)}
+                  disabled={archiving}
+                  className="rounded-xl bg-card2 px-3 py-2 text-sm hover:bg-line/40 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  キャンセル
+                </button>
+              </div>
+            </div>
           </div>
         )}
 

@@ -1221,6 +1221,127 @@ pub fn session_info(dir: &Path) -> Result<SessionInfo, BoxErr> {
     })
 }
 
+// ---------------------------------------------------------------------
+// Session archiving (Phase 20)
+// ---------------------------------------------------------------------
+
+/// Files that make up a session directory (see the module docs).
+/// [`Session::create`] refuses to start over a directory that
+/// contains `session.csv`; the GUI archive flow moves exactly
+/// this set (plus any temp files below) out of the way.
+pub const SESSION_FILES: [&str; 5] = [
+    "target.txt",
+    "session.csv",
+    "status.txt",
+    "hits.csv",
+    "hits.txt",
+];
+
+/// Transient files [`atomic_write`] may leave behind when a write
+/// is interrupted mid-way (temp file + rename). They belong to
+/// the session too and are archived along with [`SESSION_FILES`]
+/// when present.
+const SESSION_TEMP_FILES: [&str; 2] = ["target.tmp", "status.tmp"];
+
+/// Subfolder of a session directory that holds archived sessions
+/// (Phase 20). It is never itself a session marker: detection
+/// only looks for `session.csv` directly inside a directory, so
+/// an `_archive` folder sitting in a session directory does not
+/// make the parent look occupied, and repeated archives simply
+/// accumulate inside it.
+pub const ARCHIVE_DIR_NAME: &str = "_archive";
+
+/// Validate an archive folder stamp (`YYYYMMDD-HHMMSS`). Only
+/// ASCII digits and '-' are accepted, so a stamp can never
+/// escape the archive directory or collide with path syntax.
+fn validate_archive_stamp(stamp: &str) -> Result<(), BoxErr> {
+    if stamp.is_empty()
+        || stamp.len() > 32
+        || !stamp.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    {
+        return err(format!(
+            "invalid archive stamp '{}' (expected YYYYMMDD-HHMMSS)",
+            stamp
+        ));
+    }
+    Ok(())
+}
+
+/// Move `files` (names relative to `dir`) into `dest`, skipping
+/// names that do not exist, and return the names actually moved.
+/// On the first failed move, every file already moved is renamed
+/// back (best effort, reverse order) and the error is returned,
+/// so a failed archive leaves the source session in place.
+fn move_files_with_rollback(
+    dir: &Path,
+    dest: &Path,
+    files: &[&str],
+) -> Result<Vec<String>, BoxErr> {
+    let mut moved: Vec<String> = Vec::new();
+    for name in files {
+        let src = dir.join(name);
+        if !src.exists() {
+            continue;
+        }
+        if let Err(e) = fs::rename(&src, dest.join(name)) {
+            for done in moved.iter().rev() {
+                let _ = fs::rename(dest.join(done), dir.join(done));
+            }
+            return err(format!(
+                "failed to archive {} ({}); archiving was rolled back",
+                name, e
+            ));
+        }
+        moved.push((*name).to_string());
+    }
+    Ok(moved)
+}
+
+/// Archive the session in `dir` into `dir/_archive/<stamp>/`
+/// (Phase 20): every session file is moved there with a
+/// same-volume rename, freeing `dir` for a fresh
+/// [`Session::create`]. On a name collision `-2`, `-3`, … is
+/// appended until the name is free. Nothing is ever deleted —
+/// the archived directory is a complete session of its own, and
+/// [`session_info`] / [`Session::resume`] work on it unchanged.
+/// If any move fails, the files already moved are rolled back
+/// and the (then empty) archive directory is removed, so the
+/// original session stays intact.
+///
+/// `stamp` is a `YYYYMMDD-HHMMSS` label supplied by the caller
+/// (the GUI passes the user's local time; the core itself stays
+/// clock-agnostic). Returns the archive directory created.
+pub fn archive_session(dir: &Path, stamp: &str) -> Result<PathBuf, BoxErr> {
+    validate_archive_stamp(stamp)?;
+    if !dir.join("session.csv").exists() {
+        return err(format!(
+            "{} does not contain a session to archive",
+            dir.display()
+        ));
+    }
+    let archive_root = dir.join(ARCHIVE_DIR_NAME);
+    fs::create_dir_all(&archive_root)?;
+    let mut dest = archive_root.join(stamp);
+    let mut suffix = 2;
+    while dest.exists() {
+        dest = archive_root.join(format!("{}-{}", stamp, suffix));
+        suffix += 1;
+    }
+    fs::create_dir(&dest)?;
+    let mut files: Vec<&str> = SESSION_FILES.to_vec();
+    files.extend(SESSION_TEMP_FILES.iter().copied());
+    match move_files_with_rollback(dir, &dest, &files) {
+        Ok(_) => Ok(dest),
+        Err(e) => {
+            // The rollback inside move_files_with_rollback has
+            // already restored what it could; drop the (normally
+            // empty) archive directory created above.
+            let _ = fs::remove_dir(&dest);
+            Err(e)
+        }
+    }
+}
+
 /// Read the recorded hits of a session (hits.csv order =
 /// chronological). hits.csv does not store the counter, but the
 /// counter is recovered exactly from the stored key bytes via
@@ -2031,6 +2152,143 @@ mod tests {
         assert!(!repaired2);
         assert_eq!(loaded2, loaded);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn archive_test_cfg(patterns: &[&str]) -> SearchConfig {
+        SearchConfig {
+            digits: 12,
+            patterns: patterns.iter().map(|s| s.to_string()).collect(),
+            charset_name: CHARSET_NAME.to_string(),
+            key_len: 12,
+            start: 0,
+            end: 1_000_000,
+            chunk_size: 0,
+            stop_after_chunks: None,
+            engine: EngineKind::Cpu,
+            cpu_threads: Some(2),
+        }
+    }
+
+    fn archive_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "trip-archive-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    // Phase 20: archiving moves every session file into
+    // _archive/<stamp>/, frees the folder for a fresh session,
+    // and the archived copy stays a fully valid session.
+    #[test]
+    fn archive_session_moves_everything_and_stays_loadable() {
+        let dir = archive_test_dir("basic");
+        let cfg = archive_test_cfg(&["^TRIP"]);
+        let s = Session::create(&dir, &cfg).unwrap();
+        drop(s);
+        for name in SESSION_FILES {
+            assert!(dir.join(name).exists(), "{} should exist", name);
+        }
+        // A stale atomic_write temp file is a session artefact
+        // too and must be archived along.
+        fs::write(dir.join("status.tmp"), b"partial").unwrap();
+        let before = session_info(&dir).unwrap();
+
+        let dest = archive_session(&dir, "20261227-101500").unwrap();
+        assert_eq!(dest, dir.join(ARCHIVE_DIR_NAME).join("20261227-101500"));
+        for name in SESSION_FILES {
+            assert!(!dir.join(name).exists(), "{} should be moved out", name);
+            assert!(dest.join(name).exists(), "{} should be archived", name);
+        }
+        assert!(dest.join("status.tmp").exists());
+        // The parent no longer reads as a session...
+        assert!(session_info(&dir).is_err());
+        // ...but the archived copy is one, with the same identity.
+        let after = session_info(&dest).unwrap();
+        assert_eq!(after.patterns, before.patterns);
+        assert_eq!(after.pattern_hash, before.pattern_hash);
+        assert_eq!(after.next_counter, before.next_counter);
+        assert_eq!(after.digits, before.digits);
+        assert_eq!(after.charset, before.charset);
+        let resumed = Session::resume(&dest, None, None, None, None, 0, None, None, None)
+            .expect("archived session must resume");
+        drop(resumed);
+        // And the freed folder accepts a fresh, different session.
+        let cfg2 = archive_test_cfg(&["XYZ$"]);
+        let s2 = Session::create(&dir, &cfg2).unwrap();
+        drop(s2);
+        assert_eq!(session_info(&dir).unwrap().patterns, vec!["XYZ$".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Phase 20: repeated archives with the same stamp accumulate
+    // under -2, -3, … and never overwrite each other.
+    #[test]
+    fn archive_session_collision_appends_suffix() {
+        let dir = archive_test_dir("collision");
+        for want in ["20261227-120000", "20261227-120000-2", "20261227-120000-3"] {
+            let s = Session::create(&dir, &archive_test_cfg(&["^TRIP"])).unwrap();
+            drop(s);
+            let dest = archive_session(&dir, "20261227-120000").unwrap();
+            assert_eq!(dest, dir.join(ARCHIVE_DIR_NAME).join(want));
+            assert!(dest.join("session.csv").exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Phase 20: archiving a folder without a session, or with a
+    // bad stamp, fails without touching anything.
+    #[test]
+    fn archive_session_requires_a_session_and_a_clean_stamp() {
+        let dir = archive_test_dir("empty");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(archive_session(&dir, "20261227-120000").is_err());
+        assert!(!dir.join(ARCHIVE_DIR_NAME).exists());
+
+        let s = Session::create(&dir, &archive_test_cfg(&["^TRIP"])).unwrap();
+        drop(s);
+        for bad in ["", "../escape", "2026/12/27", "12 00", "a\\b", "stamp!"] {
+            assert!(
+                archive_session(&dir, bad).is_err(),
+                "stamp {:?} must be rejected",
+                bad
+            );
+        }
+        // Nothing was moved or created by the rejected attempts.
+        for name in SESSION_FILES {
+            assert!(dir.join(name).exists(), "{} must stay in place", name);
+        }
+        assert!(!dir.join(ARCHIVE_DIR_NAME).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Phase 20: when a move fails midway, the files already moved
+    // are rolled back into place.
+    #[test]
+    fn archive_move_failure_rolls_back() {
+        let dir = archive_test_dir("rollback-src");
+        let dest = archive_test_dir("rollback-dst");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dir.join("target.txt"), b"^TRIP\n").unwrap();
+        fs::write(dir.join("status.txt"), b"state: interrupted\n").unwrap();
+        // Block the second move: a non-empty directory already
+        // sits at the destination name, so renaming the file
+        // onto it fails.
+        let blocker = dest.join("status.txt");
+        fs::create_dir_all(&blocker).unwrap();
+        fs::write(blocker.join("keep"), b"x").unwrap();
+
+        let r = move_files_with_rollback(&dir, &dest, &["target.txt", "status.txt"]);
+        assert!(r.is_err(), "the blocked move must fail");
+        // target.txt was moved first and must have been restored.
+        assert!(dir.join("target.txt").exists(), "rollback must restore target.txt");
+        assert!(!dest.join("target.txt").exists());
+        assert!(dir.join("status.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dest);
     }
 }
 
