@@ -29,7 +29,11 @@
 //!   bench-patterns - Phase 21: pattern-count sweep (1/4/16
 //!                  same-shape patterns, both schemes) plus the
 //!                  scheme A prefilter on/off ablation;
-//!                  measurement only, no behaviour change
+//!                  measurement only, no behaviour change.
+//!                  Phase 22: BENCH_PATTERNS_SECS long-run knob
+//!   test-match-index - Phase 22: exactness gate for the
+//!                  indexed scheme B matcher (indexed vs linear
+//!                  full hit vectors, both B modes + SJIS)
 //!   test-des-simd - Phase 7: on-device cross-check of the SIMD
 //!                  bitslice DES path vs the scalar bitslice
 //!                  (random cases + full salt sweep); runs
@@ -722,6 +726,9 @@ fn main() -> GpuResult<()> {
     }
     if mode == "bench-patterns" {
         return trip_gpu::cpu_engine::bench_patterns();
+    }
+    if mode == "test-match-index" {
+        return trip_gpu::cpu_engine::test_match_index();
     }
     if mode == "test-des-simd" {
         return trip_gpu::cpu_engine::test_des_simd();

@@ -49,6 +49,15 @@
 //! `(counter, pattern index)` form the session records (and then
 //! re-verifies through `trip_core::generate`, like GPU hits).
 //!
+//! Phase 22: scheme B candidates reach that matcher through
+//! [`PatternMatcher`], which — for 4+ patterns — first narrows
+//! the candidate pattern set with the [`PatternIndex`]
+//! per-position filter (Phase 21 measured the plain linear scan
+//! at ~3.9 ns per pattern per candidate: at 16 patterns it was
+//! ~68% of the engine's cost). The hit lists are unchanged,
+//! element for element. Scheme A matching is untouched: its
+//! fused path already prefilters in plane form.
+//!
 //! Parallelism: a chunk is split into `threads` contiguous
 //! subranges, one `std::thread` each (scoped threads; no
 //! work-stealing — the per-counter cost is uniform, so static
@@ -65,7 +74,9 @@ use trip_core::des_search::{fused_search_64, fused_search_simd, Prefilter};
 use trip_core::des_search_sjis::{sjis_fused_search_64, sjis_fused_search_simd};
 use trip_core::keymap::{KeyOdometer, CHARSET};
 use trip_core::keyspace::{KeySpace, ShapeOdometer, SjisSpace};
-use trip_core::pattern::{compile_all, CompiledPattern, SchemeKind};
+use trip_core::pattern::{
+    compile_all, Anchor, CompiledPattern, SchemeKind, MAX_PATTERNS, TRIP_ALPHABET,
+};
 use trip_core::scheme_a_salt;
 
 type BoxErr = Box<dyn std::error::Error>;
@@ -139,17 +150,24 @@ fn platform_default_a_mode() -> AMode {
 /// and is disabled by `TRIP_CPU_A_PREFILTER=0` (Phase 21
 /// ablation toggle, measurement only — hit lists are identical
 /// either way, since the prefilter only ever skips lanes that
-/// cannot match). `affinity` holds the Phase 12-1-lite
-/// worker pinning (see [`physical_core_representatives`]):
-/// when the thread count equals the physical core count, each
-/// worker is pinned to one physical core; otherwise `None`
-/// (the Phase 12-0 sweep found pinning useless at other counts).
+/// cannot match). `b_match_index` enables the Phase 22 indexed
+/// scheme B pattern matcher ([`PatternMatcher`]); it defaults
+/// on and is disabled by `TRIP_CPU_B_MATCH=linear` (kill switch
+/// / ablation — hit lists are identical either way, since the
+/// index only ever skips patterns that cannot match, and small
+/// pattern counts use the linear scan regardless). `affinity`
+/// holds the Phase 12-1-lite worker pinning (see
+/// [`physical_core_representatives`]): when the thread count
+/// equals the physical core count, each worker is pinned to
+/// one physical core; otherwise `None` (the Phase 12-0 sweep
+/// found pinning useless at other counts).
 pub struct CpuEngine {
     threads: usize,
     a_mode: AMode,
     b_mode: BMode,
     fused: bool,
     prefilter: bool,
+    b_match_index: bool,
     affinity: Option<Vec<usize>>,
 }
 
@@ -185,6 +203,7 @@ impl CpuEngine {
             b_mode,
             fused: std::env::var("TRIP_CPU_A_LEGACY").ok().as_deref() != Some("1"),
             prefilter: std::env::var("TRIP_CPU_A_PREFILTER").ok().as_deref() != Some("0"),
+            b_match_index: std::env::var("TRIP_CPU_B_MATCH").ok().as_deref() != Some("linear"),
             affinity,
         }
     }
@@ -206,6 +225,15 @@ impl CpuEngine {
     /// `TRIP_CPU_A_PREFILTER=0` at construction time).
     pub fn prefilter_enabled(&self) -> bool {
         self.prefilter
+    }
+
+    /// Whether the Phase 22 indexed scheme B pattern matcher is
+    /// in effect for this engine (disabled only via
+    /// `TRIP_CPU_B_MATCH=linear` at construction time; pattern
+    /// counts below 4 use the linear scan regardless — see
+    /// [`PatternMatcher`]).
+    pub fn b_match_index_enabled(&self) -> bool {
+        self.b_match_index
     }
 
     /// The logical CPUs the workers are pinned to (one per
@@ -610,8 +638,210 @@ impl BMode {
     }
 }
 
+/// Byte -> index in [`TRIP_ALPHABET`]; `u8::MAX` for bytes
+/// outside the trip alphabet. Trips produced by the scheme B
+/// generators are alphabet bytes by construction (Base64 with
+/// `+` -> `.`); the MAX case only guards the indexed matcher
+/// against foreign input.
+const TRIP_CHAR_IDX: [u8; 256] = {
+    let mut t = [u8::MAX; 256];
+    let mut i = 0usize;
+    while i < 64 {
+        t[TRIP_ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    t
+};
+
+/// Phase 22 pattern index for the scheme B CPU matcher: a
+/// per-position candidate filter over the compiled pattern
+/// set — the materialised-trip analogue of scheme A's
+/// plane-form [`Prefilter`].
+///
+/// Each ANCHORED pattern (prefix / suffix / both) has exactly
+/// one legal placement, so every one of its elements sits at a
+/// known trip position. The pattern is registered at its most
+/// selective element (smallest allowed-set popcount; ties go
+/// to the lowest position): for that trip position, bucket
+/// `buckets[c]` holds the bitmask of registered patterns whose
+/// element there allows alphabet character `c`. A candidate
+/// trip can match a registered pattern only if the pattern's
+/// bit is set in the bucket for the trip's actual character at
+/// that position — the contrapositive is what makes skipping
+/// exact. SUBSTRING patterns have no fixed placement; they go
+/// to the residual mask and are always fully checked.
+///
+/// Per candidate the matcher ORs the buckets of the active
+/// probe positions (plus the residual mask) into a candidate
+/// bitmask and runs the full [`CompiledPattern::matches`] only
+/// on those patterns, in ascending pattern order — so the
+/// emitted hit list is identical to the linear scan's, element
+/// for element.
+struct PatternIndex {
+    /// (trip position, per-character pattern bitmasks) for each
+    /// position that has at least one registration.
+    probes: Vec<(usize, [u16; 64])>,
+    /// Substring patterns: always fully checked.
+    residual: u16,
+    /// Bitmask of every pattern (the foreign-byte fallback).
+    all: u16,
+}
+
+impl PatternIndex {
+    /// Build the index, or `None` when no pattern is anchored
+    /// (an all-substring set gains nothing over the linear
+    /// scan). Callers guarantee `compiled.len() <= MAX_PATTERNS`
+    /// (pattern indices must fit the u16 bitmasks).
+    fn build(compiled: &[CompiledPattern]) -> Option<PatternIndex> {
+        let trip_len = compiled.first()?.trip_len;
+        let mut probes: Vec<(usize, [u16; 64])> = Vec::new();
+        let mut residual = 0u16;
+        let mut anchored = 0usize;
+        for (pi, pat) in compiled.iter().enumerate() {
+            let bit = 1u16 << pi;
+            let base = match pat.anchor {
+                Anchor::Prefix | Anchor::Both => 0,
+                Anchor::Suffix => trip_len - pat.len(),
+                Anchor::Substring => {
+                    residual |= bit;
+                    continue;
+                }
+            };
+            anchored += 1;
+            // Most selective element; `min_by_key` returns the
+            // FIRST minimum, so ties go to the lowest position.
+            let (j, &mask) = pat
+                .masks
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, m)| m.count_ones())
+                .expect("compiled patterns have at least one element");
+            let pos = base + j;
+            let slot = match probes.iter_mut().find(|(p, _)| *p == pos) {
+                Some((_, b)) => b,
+                None => {
+                    probes.push((pos, [0u16; 64]));
+                    &mut probes.last_mut().expect("just pushed").1
+                }
+            };
+            let mut m = mask;
+            while m != 0 {
+                let c = m.trailing_zeros();
+                m &= m - 1;
+                slot[c as usize] |= bit;
+            }
+        }
+        if anchored == 0 {
+            return None;
+        }
+        let all = if compiled.len() >= 16 {
+            u16::MAX
+        } else {
+            (1u16 << compiled.len()) - 1
+        };
+        Some(PatternIndex {
+            probes,
+            residual,
+            all,
+        })
+    }
+}
+
+/// The scheme B per-candidate matcher (Phase 22): wraps the
+/// compiled pattern set with an optional [`PatternIndex`] and
+/// is constructed once per range call. The index is used only
+/// for `4..=MAX_PATTERNS` patterns (and only when the engine's
+/// `TRIP_CPU_B_MATCH=linear` kill switch is unset): below 4
+/// patterns the linear scan's cost is already at the floor the
+/// Phase 21 profile measured (3.9 ns at P=1, ~11% of the
+/// engine), and the index's probe overhead cannot beat it —
+/// keeping small counts on the proven path also keeps the P=1
+/// rate bit-for-bit the pre-Phase 22 code path.
+struct PatternMatcher<'a> {
+    compiled: &'a [CompiledPattern],
+    index: Option<PatternIndex>,
+}
+
+impl<'a> PatternMatcher<'a> {
+    fn new(compiled: &'a [CompiledPattern], index_enabled: bool) -> PatternMatcher<'a> {
+        let index = if index_enabled && (4..=MAX_PATTERNS).contains(&compiled.len()) {
+            PatternIndex::build(compiled)
+        } else {
+            None
+        };
+        PatternMatcher { compiled, index }
+    }
+
+    /// Match one computed trip against the pattern set,
+    /// recording `(counter, pattern index)` hits — the exact
+    /// output of the pre-Phase 22 linear scan (`match_trip`).
+    /// The range functions call this only when an index is in
+    /// effect (the no-index case dispatches to the free
+    /// `match_trip` instead — see its doc for why), so the
+    /// `None` arm below is just belt-and-braces.
+    #[inline(always)]
+    fn match_into(&self, hits: &mut Vec<(u64, u32)>, counter: u64, trip: &[u8; 12]) {
+        match &self.index {
+            None => self.match_linear(hits, counter, trip),
+            Some(ix) => self.match_indexed(hits, counter, trip, ix),
+        }
+    }
+
+    /// The pre-Phase 22 linear scan (same body as the free
+    /// [`match_trip`]).
+    #[inline(always)]
+    fn match_linear(&self, hits: &mut Vec<(u64, u32)>, counter: u64, trip: &[u8; 12]) {
+        for (pi, pat) in self.compiled.iter().enumerate() {
+            if pat.matches(trip) {
+                hits.push((counter, pi as u32));
+            }
+        }
+    }
+
+    /// The indexed path: narrow the candidate set through the
+    /// probe buckets, then fully match the survivors in
+    /// ascending pattern order (see [`PatternIndex`]).
+    #[inline(always)]
+    fn match_indexed(
+        &self,
+        hits: &mut Vec<(u64, u32)>,
+        counter: u64,
+        trip: &[u8; 12],
+        ix: &PatternIndex,
+    ) {
+        let mut cand = ix.residual;
+        for (pos, buckets) in &ix.probes {
+            match TRIP_CHAR_IDX[trip[*pos] as usize] {
+                u8::MAX => {
+                    // A byte outside the trip alphabet
+                    // (impossible for generated trips):
+                    // probe semantics do not apply —
+                    // check every pattern.
+                    cand = ix.all;
+                    break;
+                }
+                c => cand |= buckets[c as usize],
+            }
+        }
+        let mut m = cand;
+        while m != 0 {
+            let pi = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.compiled[pi].matches(trip) {
+                hits.push((counter, pi as u32));
+            }
+        }
+    }
+}
+
 /// Match one computed trip against the pattern set, recording
-/// `(counter, pattern index)` hits.
+/// `(counter, pattern index)` hits. This is the pre-Phase 22
+/// linear scan, kept verbatim: the Phase 22 range functions
+/// dispatch to it whenever no pattern index is in effect, so
+/// the small-pattern path keeps its exact pre-Phase 22 code
+/// shape (routing it through [`PatternMatcher::match_into`]'s
+/// two-branch method instead measured ~4% slower at P=1 in the
+/// Phase 22 ABBA comparison, even with `#[inline(always)]`).
 fn match_trip(
     hits: &mut Vec<(u64, u32)>,
     counter: u64,
@@ -631,7 +861,32 @@ fn search_b_range(
     key_len: usize,
     compiled: &[CompiledPattern],
     mode: BMode,
+    match_index: bool,
 ) -> Vec<(u64, u32)> {
+    // Phase 22 dispatch (see `match_trip`): two instantiations
+    // of the generic body, one per matcher kind.
+    let matcher = PatternMatcher::new(compiled, match_index);
+    if matcher.index.is_some() {
+        search_b_range_impl(start, n, key_len, mode, |hits, counter, trip| {
+            matcher.match_into(hits, counter, trip)
+        })
+    } else {
+        search_b_range_impl(start, n, key_len, mode, |hits, counter, trip| {
+            match_trip(hits, counter, trip, compiled)
+        })
+    }
+}
+
+fn search_b_range_impl<M>(
+    start: u64,
+    n: usize,
+    key_len: usize,
+    mode: BMode,
+    mut match_one: M,
+) -> Vec<(u64, u32)>
+where
+    M: FnMut(&mut Vec<(u64, u32)>, u64, &[u8; 12]),
+{
     let mut hits = Vec::new();
     let mut odo = KeyOdometer::new(CHARSET, key_len);
     odo.seek(start);
@@ -669,7 +924,7 @@ fn search_b_range(
             match trip_b_batch8_words12(&w0, &w1, &w2) {
                 Some(trips) => {
                     for l in 0..batch {
-                        match_trip(&mut hits, start + (done + l) as u64, &trips[l], compiled);
+                        match_one(&mut hits, start + (done + l) as u64, &trips[l]);
                     }
                 }
                 None => {
@@ -682,7 +937,7 @@ fn search_b_range(
                         kb[4..8].copy_from_slice(&w1[l].to_be_bytes());
                         kb[8..12].copy_from_slice(&w2[l].to_be_bytes());
                         let trip = trip_b_bytes(&kb);
-                        match_trip(&mut hits, start + (done + l) as u64, &trip, compiled);
+                        match_one(&mut hits, start + (done + l) as u64, &trip);
                     }
                 }
             }
@@ -699,7 +954,7 @@ fn search_b_range(
             match trip_b_batch8(&refs) {
                 Some(trips) => {
                     for l in 0..batch {
-                        match_trip(&mut hits, start + (done + l) as u64, &trips[l], compiled);
+                        match_one(&mut hits, start + (done + l) as u64, &trips[l]);
                     }
                 }
                 None => {
@@ -709,14 +964,14 @@ fn search_b_range(
                     // key from the buffered keys.
                     for l in 0..batch {
                         let trip = trip_b_bytes(&keybuf[l][..key_len]);
-                        match_trip(&mut hits, start + (done + l) as u64, &trip, compiled);
+                        match_one(&mut hits, start + (done + l) as u64, &trip);
                     }
                 }
             }
         } else {
             for i in 0..batch {
                 let trip = trip_b_bytes(odo.key());
-                match_trip(&mut hits, start + (done + i) as u64, &trip, compiled);
+                match_one(&mut hits, start + (done + i) as u64, &trip);
                 odo.increment();
             }
         }
@@ -900,7 +1155,30 @@ fn search_b_range_sjis(
     item: &SjisItem,
     compiled: &[CompiledPattern],
     mode: BMode,
+    match_index: bool,
 ) -> Vec<(u64, u32)> {
+    // Phase 22 dispatch, as in `search_b_range`.
+    let matcher = PatternMatcher::new(compiled, match_index);
+    if matcher.index.is_some() {
+        search_b_range_sjis_impl(space, item, mode, |hits, counter, trip| {
+            matcher.match_into(hits, counter, trip)
+        })
+    } else {
+        search_b_range_sjis_impl(space, item, mode, |hits, counter, trip| {
+            match_trip(hits, counter, trip, compiled)
+        })
+    }
+}
+
+fn search_b_range_sjis_impl<M>(
+    space: &SjisSpace,
+    item: &SjisItem,
+    mode: BMode,
+    mut match_one: M,
+) -> Vec<(u64, u32)>
+where
+    M: FnMut(&mut Vec<(u64, u32)>, u64, &[u8; 12]),
+{
     let mut hits = Vec::new();
     let mut odo = ShapeOdometer::new(space, item.shape, item.local_start);
     let key_len = space.byte_len;
@@ -930,11 +1208,10 @@ fn search_b_range_sjis(
             match trip_b_batch8_words12(&w0, &w1, &w2) {
                 Some(trips) => {
                     for l in 0..batch {
-                        match_trip(
+                        match_one(
                             &mut hits,
                             item.global_base + (done + l) as u64,
                             &trips[l],
-                            compiled,
                         );
                     }
                 }
@@ -945,11 +1222,10 @@ fn search_b_range_sjis(
                         kb[4..8].copy_from_slice(&w1[l].to_be_bytes());
                         kb[8..12].copy_from_slice(&w2[l].to_be_bytes());
                         let trip = trip_b_bytes(&kb);
-                        match_trip(
+                        match_one(
                             &mut hits,
                             item.global_base + (done + l) as u64,
                             &trip,
-                            compiled,
                         );
                     }
                 }
@@ -967,22 +1243,20 @@ fn search_b_range_sjis(
             match trip_b_batch8(&refs) {
                 Some(trips) => {
                     for l in 0..batch {
-                        match_trip(
+                        match_one(
                             &mut hits,
                             item.global_base + (done + l) as u64,
                             &trips[l],
-                            compiled,
                         );
                     }
                 }
                 None => {
                     for l in 0..batch {
                         let trip = trip_b_bytes(&keybuf[l][..key_len]);
-                        match_trip(
+                        match_one(
                             &mut hits,
                             item.global_base + (done + l) as u64,
                             &trip,
-                            compiled,
                         );
                     }
                 }
@@ -990,7 +1264,7 @@ fn search_b_range_sjis(
         } else {
             for i in 0..batch {
                 let trip = trip_b_bytes(odo.key());
-                match_trip(&mut hits, item.global_base + (done + i) as u64, &trip, compiled);
+                match_one(&mut hits, item.global_base + (done + i) as u64, &trip);
                 odo.advance();
             }
         }
@@ -1124,16 +1398,17 @@ impl ChunkBackend for CpuEngine {
     ) -> Result<(Vec<(u64, u32)>, u32, Duration), BoxErr> {
         let t0 = Instant::now();
         let b_mode = self.b_mode;
+        let match_index = self.b_match_index;
         let hits = match space {
             KeySpace::Alnum62 { key_len } => {
                 parallel(n, self.threads, self.affinity.as_deref(), |off, count| {
-                    search_b_range(start + off, count, *key_len, compiled, b_mode)
+                    search_b_range(start + off, count, *key_len, compiled, b_mode, match_index)
                 })
             }
             KeySpace::Sjis(sp) | KeySpace::Symbols(sp) => {
                 let items = sjis_items(sp, start, n as u64, self.threads);
                 parallel_items(items, self.threads, self.affinity.as_deref(), |item| {
-                    search_b_range_sjis(sp, item, compiled, b_mode)
+                    search_b_range_sjis(sp, item, compiled, b_mode, match_index)
                 })
             }
         };
@@ -1305,6 +1580,113 @@ pub fn bench_cpu() -> Result<(), BoxErr> {
     Ok(())
 }
 
+/// The same-shape 4-char anchored prefix sets of the Phase 21
+/// pattern-count sweep (`^SHUN`, `^AAAA`, `^BBBB`, ...), shared
+/// by [`bench_patterns`] and [`test_match_index`].
+fn bench_pattern_set(n: usize) -> Vec<String> {
+    let mut v = vec!["^SHUN".to_string()];
+    let mut i = 0usize;
+    while v.len() < n {
+        let c = (b'A' + (i % 26) as u8) as char;
+        v.push(format!("^{0}{0}{0}{0}", c));
+        i += 1;
+    }
+    v
+}
+
+/// `test-match-index` mode (Phase 22): the exactness gate for
+/// the indexed scheme B matcher. For every pattern set below,
+/// the FULL hit vector over a fixed range must be identical
+/// between the indexed matcher and the linear scan — compared
+/// as vectors, order included, not as counts. Sets: the
+/// Phase 21 sweep sets (1 / 4 / 16 same-shape prefixes) plus a
+/// mixed set exercising every anchor kind, a character class
+/// and substring patterns (the index's residual path); the
+/// mixed set's both-anchored full-length pattern is the
+/// scheme B oracle trip itself, so its oracle counter must
+/// appear. Both B modes (Simd / Shani) run, plus one SJIS
+/// shape item through [`search_b_range_sjis`]. Returns Err on
+/// the first mismatch.
+pub fn test_match_index() -> Result<(), BoxErr> {
+    let mixed: Vec<String> = [
+        "^SHUN",         // prefix
+        "HUN",           // substring (residual)
+        "YW$",           // suffix
+        "^[Ss]HUN",      // prefix, class at position 0 (registers deeper)
+        "^SHUNbIPDjvYW$", // both anchors, the oracle trip itself
+        "bIPD",          // substring (residual)
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let sets: Vec<(&str, Vec<String>, usize)> = vec![
+        ("p1", bench_pattern_set(1), 1 << 24),
+        ("p4", bench_pattern_set(4), 1 << 27),
+        ("p16", bench_pattern_set(16), 1 << 27),
+        ("mixed", mixed, 1 << 26),
+    ];
+    for (name, pats, range) in &sets {
+        let compiled = compile_all(pats, SchemeKind::B)
+            .map_err(|e| format!("pattern error: {}", e))?;
+        for mode in [BMode::Simd, BMode::Shani] {
+            let lin = search_b_range(0, *range, 12, &compiled, mode, false);
+            let idx = search_b_range(0, *range, 12, &compiled, mode, true);
+            if lin != idx {
+                return Err(format!(
+                    "MATCH_INDEX MISMATCH set={} mode={} linear_hits={} indexed_hits={}",
+                    name,
+                    mode.label(),
+                    lin.len(),
+                    idx.len()
+                )
+                .into());
+            }
+            println!(
+                "MATCH_INDEX set={} mode={} range={} hits={} equal=true",
+                name,
+                mode.label(),
+                range,
+                idx.len()
+            );
+        }
+    }
+    // SJIS path (shared matcher, shape-odometer caller).
+    let sjis = KeySpace::from_config("sjis", 12, 12).ok_or("sjis B space")?;
+    let sp = match &sjis {
+        KeySpace::Sjis(sp) => sp,
+        _ => unreachable!(),
+    };
+    let compiled = compile_all(&bench_pattern_set(4), SchemeKind::B)
+        .map_err(|e| format!("pattern error: {}", e))?;
+    let item = SjisItem {
+        shape: 0,
+        local_start: 0,
+        global_base: 0,
+        count: 1 << 22,
+    };
+    for mode in [BMode::Simd, BMode::Shani] {
+        let lin = search_b_range_sjis(sp, &item, &compiled, mode, false);
+        let idx = search_b_range_sjis(sp, &item, &compiled, mode, true);
+        if lin != idx {
+            return Err(format!(
+                "MATCH_INDEX MISMATCH set=sjis-p4 mode={} linear_hits={} indexed_hits={}",
+                mode.label(),
+                lin.len(),
+                idx.len()
+            )
+            .into());
+        }
+        println!(
+            "MATCH_INDEX set=sjis-p4 mode={} range={} hits={} equal=true",
+            mode.label(),
+            item.count,
+            idx.len()
+        );
+    }
+    println!("MATCH_INDEX_ALL equal=true");
+    Ok(())
+}
+
 /// `bench-patterns` mode (Phase 21, measurement only): how the
 /// CPU engine's rate degrades as the pattern count grows, plus
 /// the scheme A prefilter ablation. Pattern sets are same-shape
@@ -1314,7 +1696,10 @@ pub fn bench_cpu() -> Result<(), BoxErr> {
 /// 2^20 counters, then scales the range to target ~2 s (bounded
 /// to [2^20, 2^27]), mirroring [`bench_cpu`]. Thread counts:
 /// the logical CPU count for every set, plus a single-thread
-/// line for the 1- and 16-pattern sets.
+/// line for the 1- and 16-pattern sets. Phase 22 adds the
+/// `BENCH_PATTERNS_SECS` long-run knob (see the body) and the
+/// `b_match` field in the INFO line (the Phase 22 matcher state
+/// the sweep ran under).
 ///
 /// The prefilter section constructs engines with
 /// `TRIP_CPU_A_PREFILTER` unset (on) and `=0` (off) at the
@@ -1325,32 +1710,41 @@ pub fn bench_cpu() -> Result<(), BoxErr> {
 /// mode changes default search behaviour: it only calls the
 /// same `search_*_multi` entry points as `bench-cpu`.
 pub fn bench_patterns() -> Result<(), BoxErr> {
-    fn pattern_set(n: usize) -> Vec<String> {
-        let mut v = vec!["^SHUN".to_string()];
-        let mut i = 0usize;
-        while v.len() < n {
-            let c = (b'A' + (i % 26) as u8) as char;
-            v.push(format!("^{0}{0}{0}{0}", c));
-            i += 1;
-        }
-        v
-    }
-
     let logical = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
+    // Phase 22: `BENCH_PATTERNS_SECS` stretches the target run
+    // length (and with it the range cap) for the final gate
+    // numbers; unset, the Phase 21 sweep methodology is
+    // unchanged (~2 s target, 2^27 cap).
+    let target_secs: f64 = std::env::var("BENCH_PATTERNS_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&s| s > 0.0)
+        .unwrap_or(2.0);
+    let range_cap = if target_secs > 2.0 {
+        1usize << 31
+    } else {
+        1usize << 27
+    };
     println!(
-        "BENCH_PATTERNS_INFO logical={} dispatched_a={} dispatched_b={}",
+        "BENCH_PATTERNS_INFO logical={} dispatched_a={} dispatched_b={} target_secs={} b_match={}",
         logical,
         AMode::resolved().label(),
-        BMode::resolved().label()
+        BMode::resolved().label(),
+        target_secs,
+        if CpuEngine::new(1).b_match_index_enabled() {
+            "index"
+        } else {
+            "linear"
+        }
     );
     let probe = 1usize << 20;
     // (range, secs, rate) for one measured run of `run`.
     let measure = |run: &dyn Fn(usize) -> Result<f64, BoxErr>|
      -> Result<(usize, f64, f64), BoxErr> {
         let probe_rate = probe as f64 / run(probe)?;
-        let target = ((probe_rate * 2.0) as usize).clamp(1 << 20, 1 << 27);
+        let target = ((probe_rate * target_secs) as usize).clamp(1 << 20, range_cap);
         let secs = run(target)?;
         Ok((target, secs, target as f64 / secs))
     };
@@ -1361,7 +1755,7 @@ pub fn bench_patterns() -> Result<(), BoxErr> {
             SchemeKind::A => 8,
         };
         for &count in &[1usize, 4, 16] {
-            let pats = pattern_set(count);
+            let pats = bench_pattern_set(count);
             let compiled = compile_all(&pats, scheme)
                 .map_err(|e| format!("pattern error: {}", e))?;
             let flat = FlatPatterns::from_compiled(&compiled);
@@ -1414,7 +1808,7 @@ pub fn bench_patterns() -> Result<(), BoxErr> {
     // patterns, prefilter on vs off via the construction-time
     // environment toggle.
     for &count in &[1usize, 16] {
-        let pats = pattern_set(count);
+        let pats = bench_pattern_set(count);
         let compiled = compile_all(&pats, SchemeKind::A)
             .map_err(|e| format!("pattern error: {}", e))?;
         let flat = FlatPatterns::from_compiled(&compiled);
@@ -1770,7 +2164,7 @@ pub fn profile_b() -> Result<(), BoxErr> {
         black_box(&keybuf);
     });
     let pipe62 = time_stage(8192, 200, || {
-        let hits = search_b_range(987_654_321, 8192, 12, &pat_b, BMode::Simd);
+        let hits = search_b_range(987_654_321, 8192, 12, &pat_b, BMode::Simd, true);
         black_box(&hits);
     });
 
@@ -1803,7 +2197,7 @@ pub fn profile_b() -> Result<(), BoxErr> {
             count: 8192,
         };
         let pipe = time_stage(8192, 200, || {
-            let hits = search_b_range_sjis(&sp, &item, &pat_b, BMode::Simd);
+            let hits = search_b_range_sjis(&sp, &item, &pat_b, BMode::Simd, true);
             black_box(&hits);
         });
         sjis_lines.push(format!(
@@ -2322,6 +2716,8 @@ mod tests {
                     a_mode: mode,
                     b_mode: BMode::Shani,
                     fused: false,
+                    prefilter: true,
+                    b_match_index: true,
                     affinity: None,
                 };
                 let fused_e = CpuEngine {
@@ -2329,6 +2725,8 @@ mod tests {
                     a_mode: mode,
                     b_mode: BMode::Shani,
                     fused: true,
+                    prefilter: true,
+                    b_match_index: true,
                     affinity: None,
                 };
                 let (h_legacy, _, _) =

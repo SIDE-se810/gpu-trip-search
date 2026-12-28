@@ -148,6 +148,7 @@ trip-gpu search --resume <フォルダ>
 | `TRIP_DEVICE` | OpenCL デバイスの選択ヒント |
 | `TRIP_CPU_B=shani\|simd` | CPU 方式B の経路を強制（既定: AVX2 が使えれば SIMD、他は SHA-NI） |
 | `TRIP_CPU_A=scalar\|simd` | CPU 方式A の DES バッチを強制（既定はプラットフォーム依存。aarch64 はスカラ） |
+| `TRIP_CPU_B_MATCH=linear` | CPU 方式B のパターン照合を線形スキャンに固定（既定は 4 件以上で索引化。ヒット結果は同一） |
 
 CPU ベンチマーク（両方式・複数スレッド数で計測）:
 
