@@ -23,7 +23,13 @@
 //!   match. Batches straddling a salt boundary — and every
 //!   batch when `TRIP_CPU_A_LEGACY=1` — use the Phase 6/7
 //!   byte-key path above; both paths are gated to identical
-//!   hit lists.
+//!   hit lists. The prefilter itself can be bypassed with
+//!   `TRIP_CPU_A_PREFILTER=0` (Phase 21 ablation toggle, kept
+//!   for measurement like `TRIP_CPU_A_LEGACY`): the fused path
+//!   then extracts and fully matches every lane. The default
+//!   (variable unset or any other value) is prefilter on, so
+//!   search behaviour is unchanged unless the variable is set
+//!   deliberately.
 //! - Scheme B (12-digit SHA-1): two paths, selected by
 //!   [`BMode`] (environment `TRIP_CPU_B=shani|simd` wins; the
 //!   platform default is SIMD on AVX2 x86_64, the crate path
@@ -128,7 +134,12 @@ fn platform_default_a_mode() -> AMode {
 /// `fused` enables the Phase 8 fused scheme A path
 /// ([`trip_core::des_search`]); it defaults on and is disabled
 /// by `TRIP_CPU_A_LEGACY=1` (kept for ablation measurement and
-/// as a kill switch). `affinity` holds the Phase 12-1-lite
+/// as a kill switch). `prefilter` enables the Phase 8 plane-form
+/// pattern prefilter on the fused scheme A path; it defaults on
+/// and is disabled by `TRIP_CPU_A_PREFILTER=0` (Phase 21
+/// ablation toggle, measurement only — hit lists are identical
+/// either way, since the prefilter only ever skips lanes that
+/// cannot match). `affinity` holds the Phase 12-1-lite
 /// worker pinning (see [`physical_core_representatives`]):
 /// when the thread count equals the physical core count, each
 /// worker is pinned to one physical core; otherwise `None`
@@ -138,6 +149,7 @@ pub struct CpuEngine {
     a_mode: AMode,
     b_mode: BMode,
     fused: bool,
+    prefilter: bool,
     affinity: Option<Vec<usize>>,
 }
 
@@ -172,6 +184,7 @@ impl CpuEngine {
             a_mode,
             b_mode,
             fused: std::env::var("TRIP_CPU_A_LEGACY").ok().as_deref() != Some("1"),
+            prefilter: std::env::var("TRIP_CPU_A_PREFILTER").ok().as_deref() != Some("0"),
             affinity,
         }
     }
@@ -186,6 +199,13 @@ impl CpuEngine {
 
     pub fn b_mode(&self) -> BMode {
         self.b_mode
+    }
+
+    /// Whether the scheme A fused-path pattern prefilter is in
+    /// effect for this engine (Phase 21: disabled only via
+    /// `TRIP_CPU_A_PREFILTER=0` at construction time).
+    pub fn prefilter_enabled(&self) -> bool {
+        self.prefilter
     }
 
     /// The logical CPUs the workers are pinned to (one per
@@ -1135,8 +1155,11 @@ impl ChunkBackend for CpuEngine {
         // One prefilter per search call, shared by all
         // workers (it is read-only). Declines (None) for
         // pattern sets with no narrow position; the fused
-        // path then extracts every lane.
-        let prefilter = if fused {
+        // path then extracts every lane. The Phase 21
+        // ablation toggle (`TRIP_CPU_A_PREFILTER=0` at engine
+        // construction) forces the same extract-every-lane
+        // behaviour for measurement; hit lists are identical.
+        let prefilter = if fused && self.prefilter {
             Prefilter::new(compiled)
         } else {
             None
@@ -1278,6 +1301,148 @@ pub fn bench_cpu() -> Result<(), BoxErr> {
                 rate / 1e6
             );
         }
+    }
+    Ok(())
+}
+
+/// `bench-patterns` mode (Phase 21, measurement only): how the
+/// CPU engine's rate degrades as the pattern count grows, plus
+/// the scheme A prefilter ablation. Pattern sets are same-shape
+/// 4-char anchored prefixes (`^SHUN`, `^AAAA`, `^BBBB`, ...) so
+/// per-pattern cost is comparable across counts; counts are 1 /
+/// 4 / 16 (16 is the GUI's pattern cap). Each run probes with
+/// 2^20 counters, then scales the range to target ~2 s (bounded
+/// to [2^20, 2^27]), mirroring [`bench_cpu`]. Thread counts:
+/// the logical CPU count for every set, plus a single-thread
+/// line for the 1- and 16-pattern sets.
+///
+/// The prefilter section constructs engines with
+/// `TRIP_CPU_A_PREFILTER` unset (on) and `=0` (off) at the
+/// logical thread count for 1 and 16 patterns; the printed
+/// `prefilter=` value is read back from the constructed engine
+/// so a failed toggle would be visible in the output. The
+/// variable is removed again before returning. Nothing in this
+/// mode changes default search behaviour: it only calls the
+/// same `search_*_multi` entry points as `bench-cpu`.
+pub fn bench_patterns() -> Result<(), BoxErr> {
+    fn pattern_set(n: usize) -> Vec<String> {
+        let mut v = vec!["^SHUN".to_string()];
+        let mut i = 0usize;
+        while v.len() < n {
+            let c = (b'A' + (i % 26) as u8) as char;
+            v.push(format!("^{0}{0}{0}{0}", c));
+            i += 1;
+        }
+        v
+    }
+
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    println!(
+        "BENCH_PATTERNS_INFO logical={} dispatched_a={} dispatched_b={}",
+        logical,
+        AMode::resolved().label(),
+        BMode::resolved().label()
+    );
+    let probe = 1usize << 20;
+    // (range, secs, rate) for one measured run of `run`.
+    let measure = |run: &dyn Fn(usize) -> Result<f64, BoxErr>|
+     -> Result<(usize, f64, f64), BoxErr> {
+        let probe_rate = probe as f64 / run(probe)?;
+        let target = ((probe_rate * 2.0) as usize).clamp(1 << 20, 1 << 27);
+        let secs = run(target)?;
+        Ok((target, secs, target as f64 / secs))
+    };
+
+    for scheme in [SchemeKind::B, SchemeKind::A] {
+        let key_len = match scheme {
+            SchemeKind::B => 12,
+            SchemeKind::A => 8,
+        };
+        for &count in &[1usize, 4, 16] {
+            let pats = pattern_set(count);
+            let compiled = compile_all(&pats, scheme)
+                .map_err(|e| format!("pattern error: {}", e))?;
+            let flat = FlatPatterns::from_compiled(&compiled);
+            let mut thread_counts = vec![logical];
+            if (count == 1 || count == 16) && logical != 1 {
+                thread_counts.push(1);
+            }
+            for threads in thread_counts {
+                let engine = CpuEngine::new(threads);
+                let run = |n: usize| -> Result<f64, BoxErr> {
+                    let t0 = Instant::now();
+                    match scheme {
+                        SchemeKind::B => {
+                            engine.search_b_multi(
+                                0,
+                                n,
+                                &KeySpace::Alnum62 { key_len },
+                                &flat,
+                                &compiled,
+                            )?;
+                        }
+                        SchemeKind::A => {
+                            engine.search_a_multi(
+                                0,
+                                n,
+                                &KeySpace::Alnum62 { key_len },
+                                &flat,
+                                &compiled,
+                            )?;
+                        }
+                    }
+                    Ok(t0.elapsed().as_secs_f64())
+                };
+                let (range, secs, rate) = measure(&run)?;
+                println!(
+                    "BENCH_PATTERNS scheme={} patterns={} threads={} range={} secs={:.3} trips_per_sec={:.0} mtrips={:.2}",
+                    scheme.csv_name(),
+                    count,
+                    threads,
+                    range,
+                    secs,
+                    rate,
+                    rate / 1e6
+                );
+            }
+        }
+    }
+
+    // Scheme A prefilter ablation (Phase 21): same engine, same
+    // patterns, prefilter on vs off via the construction-time
+    // environment toggle.
+    for &count in &[1usize, 16] {
+        let pats = pattern_set(count);
+        let compiled = compile_all(&pats, SchemeKind::A)
+            .map_err(|e| format!("pattern error: {}", e))?;
+        let flat = FlatPatterns::from_compiled(&compiled);
+        for off in [false, true] {
+            if off {
+                std::env::set_var("TRIP_CPU_A_PREFILTER", "0");
+            } else {
+                std::env::remove_var("TRIP_CPU_A_PREFILTER");
+            }
+            let engine = CpuEngine::new(logical);
+            let run = |n: usize| -> Result<f64, BoxErr> {
+                let t0 = Instant::now();
+                engine.search_a_multi(0, n, &KeySpace::Alnum62 { key_len: 8 }, &flat, &compiled)?;
+                Ok(t0.elapsed().as_secs_f64())
+            };
+            let (range, secs, rate) = measure(&run)?;
+            println!(
+                "BENCH_PREFILTER patterns={} prefilter={} threads={} range={} secs={:.3} trips_per_sec={:.0} mtrips={:.2}",
+                count,
+                if engine.prefilter_enabled() { "on" } else { "off" },
+                logical,
+                range,
+                secs,
+                rate,
+                rate / 1e6
+            );
+        }
+        std::env::remove_var("TRIP_CPU_A_PREFILTER");
     }
     Ok(())
 }

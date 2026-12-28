@@ -26,6 +26,10 @@
 //!                  at the default and logical thread counts.
 //!                  Phase 7: scheme A is measured with the
 //!                  dispatched DES batch and with scalar forced
+//!   bench-patterns - Phase 21: pattern-count sweep (1/4/16
+//!                  same-shape patterns, both schemes) plus the
+//!                  scheme A prefilter on/off ablation;
+//!                  measurement only, no behaviour change
 //!   test-des-simd - Phase 7: on-device cross-check of the SIMD
 //!                  bitslice DES path vs the scalar bitslice
 //!                  (random cases + full salt sweep); runs
@@ -715,6 +719,9 @@ fn main() -> GpuResult<()> {
     }
     if mode == "bench-cpu" {
         return trip_gpu::cpu_engine::bench_cpu();
+    }
+    if mode == "bench-patterns" {
+        return trip_gpu::cpu_engine::bench_patterns();
     }
     if mode == "test-des-simd" {
         return trip_gpu::cpu_engine::test_des_simd();
