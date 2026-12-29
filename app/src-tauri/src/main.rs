@@ -916,6 +916,25 @@ async fn get_device_name(state: State<'_, AppState>) -> Result<Option<String>, S
     Ok(name)
 }
 
+/// Phase 24: machine CPU topology for the thread slider —
+/// physical cores (the initial value, from the same
+/// `default_threads()` source the CLI uses) and logical
+/// processors (the slider maximum). Cheap OS queries, run on
+/// the blocking pool like the other probes (Phase 19, F2).
+#[derive(Serialize)]
+struct ThreadTopology {
+    physical: usize,
+    logical: usize,
+}
+
+#[tauri::command]
+async fn get_thread_topology() -> Result<ThreadTopology, String> {
+    let (physical, logical) = tauri::async_runtime::spawn_blocking(trip_gpu::cpu_topology)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ThreadTopology { physical, logical })
+}
+
 /// Archive the session in `session_dir` into
 /// `<session_dir>/_archive/<stamp>/` (Phase 20), freeing the
 /// folder for a fresh start. `stamp` is a `YYYYMMDD-HHMMSS`
@@ -1476,6 +1495,7 @@ fn main() {
             stop_search,
             get_session_info,
             get_device_name,
+            get_thread_topology,
             archive_session,
             get_space_info,
             start_benchmark,

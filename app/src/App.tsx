@@ -3,6 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { headerEngineLabel, type GpuNameState } from "./engineLabel";
+import {
+  FALLBACK_THREAD_INIT,
+  threadInitFromTopology,
+  type ThreadTopology,
+} from "./threadInit";
 
 // ---------------------------------------------------------------------
 // DTOs (mirror the Rust backend; serde camelCase)
@@ -193,7 +198,12 @@ export default function App() {
   const [charset, setCharset] = useState<"alnum62" | "sjis" | "symbols">("alnum62");
   const [spaceInfo, setSpaceInfo] = useState<SpaceInfo | null>(null);
   const [engine, setEngine] = useState<"gpu" | "cpu">("gpu");
-  const [threads, setThreads] = useState(8);
+  // Phase 24: the thread slider initialises from the
+  // machine's real topology (fetched at startup below); until
+  // the backend answers, the neutral fallback from
+  // threadInit.ts applies — never a count tuned to one PC.
+  const [threads, setThreads] = useState(FALLBACK_THREAD_INIT.threads);
+  const [maxThreads, setMaxThreads] = useState(FALLBACK_THREAD_INIT.maxThreads);
   // Phase 23: real OpenCL device name for the header label,
   // fetched from the backend at startup (never hardcoded).
   const [gpuName, setGpuName] = useState<GpuNameState>({ status: "loading" });
@@ -273,6 +283,24 @@ export default function App() {
       })
       .catch(() => {
         if (!cancelled) setGpuName({ status: "unavailable" });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // ---- thread slider topology (Phase 24) ----
+  useEffect(() => {
+    let cancelled = false;
+    invoke<ThreadTopology>("get_thread_topology")
+      .then((topo) => {
+        if (cancelled) return;
+        const init = threadInitFromTopology(topo);
+        setThreads(init.threads);
+        setMaxThreads(init.maxThreads);
+      })
+      .catch(() => {
+        // Keep the neutral fallback; the slider stays usable.
       });
     return () => {
       cancelled = true;
@@ -672,7 +700,7 @@ export default function App() {
               <input
                 type="range"
                 min={1}
-                max={16}
+                max={maxThreads}
                 step={1}
                 value={threads}
                 disabled={running}
@@ -680,7 +708,8 @@ export default function App() {
                 className="mt-1 w-full accent-cyan-500"
               />
               <p className="mt-1 text-xs leading-relaxed text-sub">
-                方式Aは8スレッドで16スレッド時の約9割に達します（実測）。
+                初期値はこのPCの物理コア数です。物理コア数を超える設定は
+                SMT（同時マルチスレッディング）を使うため、伸びは緩やかになります。
                 再開時はセッションと異なるスレッド数でも構いません。
               </p>
             </div>

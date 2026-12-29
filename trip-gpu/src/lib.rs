@@ -263,6 +263,20 @@ pub fn default_device_name() -> GpuResult<String> {
     Ok(device.name()?)
 }
 
+/// CPU topology for the GUI's thread slider (Phase 24):
+/// `(physical cores, logical processors)`. The physical count
+/// is exactly [`cpu_engine::default_threads`] — the same value
+/// the CLI defaults to — so the GUI's initial thread count and
+/// the CLI's cannot drift; the logical count is
+/// `available_parallelism`. Pure OS queries, no engine state.
+pub fn cpu_topology() -> (usize, usize) {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    (cpu_engine::default_threads(), logical)
+}
+
 impl Gpu {
     pub fn new() -> GpuResult<(Gpu, String)> {
         Self::new_select(None)
