@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { headerEngineLabel, type GpuNameState } from "./engineLabel";
 
 // ---------------------------------------------------------------------
 // DTOs (mirror the Rust backend; serde camelCase)
@@ -193,6 +194,9 @@ export default function App() {
   const [spaceInfo, setSpaceInfo] = useState<SpaceInfo | null>(null);
   const [engine, setEngine] = useState<"gpu" | "cpu">("gpu");
   const [threads, setThreads] = useState(8);
+  // Phase 23: real OpenCL device name for the header label,
+  // fetched from the backend at startup (never hardcoded).
+  const [gpuName, setGpuName] = useState<GpuNameState>({ status: "loading" });
   const [rows, setRows] = useState<string[]>(["^TRIP"]);
   const [reports, setReports] = useState<Map<number, PatternReport>>(new Map());
   const [sessionDir, setSessionDir] = useState("");
@@ -257,6 +261,24 @@ export default function App() {
     activePatterns.length > 0 &&
     activeRowIdx.every((_, k) => reports.get(k)?.ok === true);
 
+  // ---- header device name (Phase 23) ----
+  useEffect(() => {
+    let cancelled = false;
+    invoke<string | null>("get_device_name")
+      .then((name) => {
+        if (cancelled) return;
+        setGpuName(
+          name ? { status: "ready", name } : { status: "unavailable" },
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setGpuName({ status: "unavailable" });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // ---- key-space info for the selected mode ----
   useEffect(() => {
     invoke<SpaceInfo>("get_space_info", { charset, digits })
@@ -312,6 +334,10 @@ export default function App() {
         await listen<BenchFinished>("bench_finished", (e) => {
           const f = e.payload;
           setBenchRunning(false);
+          // Phase 23: the benchmark's GPU label is the backend's
+          // device name — adopt it as the header's source too.
+          const gpuRes = f.results.find((r) => r.engine === "gpu");
+          if (gpuRes) setGpuName({ status: "ready", name: gpuRes.label });
           if (f.error) {
             setBenchError(f.error);
           } else if (f.results.length > 0) {
@@ -902,9 +928,7 @@ export default function App() {
             {statusPill.label}
           </span>
           <span className="text-xs text-sub">
-            {engine === "gpu"
-              ? "RX 7800 XT / OpenCL / GPU"
-              : `CPU / ${threads}スレッド`}
+            {headerEngineLabel(engine, threads, gpuName)}
           </span>
           <div className="ml-auto flex overflow-hidden rounded-xl border border-line">
             {(

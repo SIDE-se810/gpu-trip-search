@@ -252,6 +252,17 @@ fn select_device(pref: Option<&str>) -> GpuResult<(Platform, Device)> {
     Err(format!("no OpenCL device matches device preference '{}'", pref).into())
 }
 
+/// Name of the device [`Gpu::new`] would select, without
+/// building a context or compiling kernels (Phase 23). The GUI
+/// header label asks this at startup; the returned string is the
+/// same `device.name()` a constructed `Gpu` reports, from the
+/// same selection logic, so it cannot drift from the name the
+/// benchmark panel shows.
+pub fn default_device_name() -> GpuResult<String> {
+    let (_platform, device) = select_device(None)?;
+    Ok(device.name()?)
+}
+
 impl Gpu {
     pub fn new() -> GpuResult<(Gpu, String)> {
         Self::new_select(None)

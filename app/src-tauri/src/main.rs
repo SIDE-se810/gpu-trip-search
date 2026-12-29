@@ -898,6 +898,24 @@ async fn get_session_info(session_dir: String) -> Result<SessionInfoDto, String>
         .map_err(|e| e.to_string())?
 }
 
+/// Phase 23: the header's device label. Returns the name of the
+/// OpenCL device the engine selects — the same string the
+/// benchmark panel shows — or `None` when no device answers.
+/// Fast path: a search/benchmark already initialised the GPU and
+/// recorded the name in the slot. Otherwise enumerate only (no
+/// context or kernel build) via `trip_gpu::default_device_name`,
+/// on the blocking pool (Phase 19, F2).
+#[tauri::command]
+async fn get_device_name(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    if let Some(name) = state.0.lock().unwrap().device_name.clone() {
+        return Ok(Some(name));
+    }
+    let name = tauri::async_runtime::spawn_blocking(|| trip_gpu::default_device_name().ok())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
 /// Archive the session in `session_dir` into
 /// `<session_dir>/_archive/<stamp>/` (Phase 20), freeing the
 /// folder for a fresh start. `stamp` is a `YYYYMMDD-HHMMSS`
@@ -1457,6 +1475,7 @@ fn main() {
             resume_search,
             stop_search,
             get_session_info,
+            get_device_name,
             archive_session,
             get_space_info,
             start_benchmark,
