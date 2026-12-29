@@ -1,0 +1,55 @@
+name: CI
+
+# Build + test the Rust crates (trip-core / trip-gpu CLI) on Linux and
+# Windows hosted runners. The Tauri GUI (app/) is intentionally not
+# built here: it needs the full desktop toolchain and is released from
+# ykdesk. Public repository, so standard runners are free.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenCL ICD loader headers
+        run: sudo apt-get update && sudo apt-get install -y ocl-icd-opencl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test trip-core
+        run: cargo test -p trip-core --release
+      - name: Build trip-gpu CLI
+        run: cargo build -p trip-gpu --release
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trip-gpu-linux-x64
+          path: target/release/trip-gpu
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Generate OpenCL.lib from the bundled .def
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $lib = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\lib.exe" | Select-Object -First 1
+          & $lib.FullName /def:opencl-lib\OpenCL.def /out:opencl-lib\OpenCL.lib /machine:x64
+      - name: Test trip-core
+        run: cargo test -p trip-core --release
+      - name: Build trip-gpu CLI
+        run: cargo build -p trip-gpu --release
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trip-gpu-windows-x64
+          path: target/release/trip-gpu.exe
+          if-no-files-found: error
